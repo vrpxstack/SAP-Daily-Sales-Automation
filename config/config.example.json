@@ -1,0 +1,18 @@
+{
+  "hana": {
+    "host": "localhost",
+    "port": 30015,
+    "database": "",
+    "user": "READ_ONLY_USER",
+    "credential_source": "windows_credential_manager"
+  },
+  "report": {
+    "sql_file": "sql/Daily_Report_Template.sql",
+    "date_format": "YYYY-MM-DD"
+  },
+  "output": {
+    "raw_directory": "output/Raw",
+    "cleaned_directory": "output/Cleaned",
+    "validation_directory": "output/Validation"
+  }
+}
