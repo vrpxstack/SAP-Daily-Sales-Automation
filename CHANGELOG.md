@@ -1,25 +1,67 @@
 # Changelog
 
-All notable changes to this project will be documented in this file.
+## v0.2.4 — Database Location Management, Documentation, and Stabilization
 
-The format follows Keep a Changelog principles. Versioning uses Semantic Versioning where practical.
+### Step 0 stabilization fixes
 
-## [Unreleased]
+- **Cleaner & SQLite integration:**
+  - Added `clean_dataframe()` in `src/cleaner_engine.py` and updated `clean_database_runs()` to clean batches directly in memory instead of writing/re-reading temporary `.xlsx` files (fixes `=`-prefixed strings corrupting to `'0'` and improves batch speed).
+  - Fixed `Invoice Date` parsing so ISO `YYYY-MM-DD[...]` dates parse strictly as year-month-day while non-ISO strings remain day-first (fixes silent day/month swaps and mixed-batch `NaT` drops).
+  - Made re-cleaning atomic per run using SQLite `TEMP` staging tables so mid-run failures leave prior cleaned data and validation records intact.
+  - Added per-run export-customer pre-scanning (using `is_export_invoice_no()`) and `NULL`-safe cross-batch duplicate detection so A/R Credit Memo `Export` inheritance and duplicate checks work across batch boundaries.
+  - Updated `export_customers` upserts to record `party_name` and touch only export rows seen in the current run (preserving historical `last_seen_date` and `source_run_id` for unrelated customers).
+  - Externalized organisation-specific classification rules (export invoice prefixes, inter-branch company prefixes, sample customer names, export-sample suffix, scrap/marketing item prefixes) into the `cleaner` section of `config/config.json` with neutral defaults, and supported both `Pvt Ltd` and `Private Limited` export-sample exclusions from `Inter-Branch Sale`.
+  - Added an anonymized `sql/Daily_Report_Template.example.sql` and gitignored local `sql/Daily_Report_Template.sql` and `HANDOFF_TO_CODEX.md` so public pushes contain no organisation-specific schema or notes.
+- **Exports & SQLite safety:**
+  - Added upfront `MAX_EXCEL_DATA_ROWS` (`1,048,575`) validation, per-run `COMPLETED` status verification, column unioning across RAW runs, and explicit string typing (`data_type = "s"`) for `=`-prefixed cells in `export_runs_to_excel()` to prevent Excel formula injection.
+  - Aligned `database_path()` fallback default to `database/sap_daily_sales.sqlite3`, skipped unnecessary `schema_metadata` writes on open, added context-manager support to `SalesDatabase`, validated `HanaConnector` before creating the SQLite file, and protected original extraction errors if marking a run `FAILED` fails.
+- **Shared config, HANA connector, GUI, and scheduling:**
+  - Extracted headless `src/config.py` (`load_config`, atomic `save_config`, `get_batch_size`, `load_sql`, `prepare_sql`, `run_pipeline`) and repaired `src/run_scheduled.py` (previously failing with `ImportError`).
+  - Wired `connect_timeout` (`connectTimeout` in ms), switched to `dotenv_values()` (no global `os.environ` mutation), tightened schema validation, deduplicated `SET SCHEMA` handling (including leading comments), and validated `batch_size >= 1`.
+  - Refactored `src/main.py` (~900 → ~450 lines): fixed background-thread state mutation race, disabled all action buttons while busy, moved exports and DB backup off the Tk main thread, backed up to a temp file before `os.replace`, asked confirmation before creating backup parent directories, added `*.sqlite` to the Browse filter, added a shared status/progress bar visible on all tabs, configured rotating file logging (`logs/app.log`), respected `output.base_directory`, and fixed stale UI messages.
+  - Removed dead code (`src/cleaner_adapter.py`, unused `DEFAULT_CONFIG`, unused `pandas`/`tkinter`/`numpy`/`datetime` imports, unused `to_text`/`to_number`/`is_zero`/`apply_excel_table`, `execute_query`/`extract`, unreachable `total == 0` check, redundant `except Exception: raise`).
+  - Replaced hardcoded internal host/user/schema values in `config/config.example.json` (bumped to `0.2.4`) and `test_hana_connection.py` (reads `config.json` or prompts; exits `1` on failure), and aligned `README.md` and `.env.example`.
+  - Expanded the unit test suite from 5 to 20 tests (added `tests/test_config_and_hana.py` and regression tests for dates, formulas, cross-batch rules, rollback, `export_customers`, Excel limits, and mocked `HanaConnector`).
 
-### Added
-- Initial project documentation and repository structure.
-- Security guidance for local SAP HANA configuration, company SQL, and generated reports.
+### Original v0.2.4 features
 
-### Planned
-- SAP HANA extraction using an approved tenant connection and read-only account.
-- Date-range-driven execution of the approved daily sales SQL report.
-- Raw Excel export.
-- Adapter to pass the raw export to the separately maintained SAP Sales Cleaner.
-- Cleaned Excel output, validation reporting, and run status.
-- Automated tests and a Windows launch workflow.
+- Changed the example/default SQLite location to `database/sap_daily_sales.sqlite3` in the project-root `database/` directory, outside the source/tools folders.
+- Added a **Database Location** GUI tab to display the active database path, browse for another database file, and save the selected location.
+- Added support for `.sqlite`, `.sqlite3` and `.db` database file extensions in the location selector.
+- When the destination file does not exist, the application can copy the current database using SQLite's online backup API; the source database is retained unchanged.
+- When the destination already exists, the application asks for confirmation before switching to it. Existing databases are not overwritten or merged.
+- Saves the selected absolute database path in `config/config.json` for subsequent application launches.
+- Expanded README with installation, configuration, database-location behaviour, workflow instructions, SQLite schema/table definitions, indexes, security guidance and known limitations.
 
-## [0.1.0] - Initial project baseline
+## v0.2.3 — SQLite Cleaner Integration
 
-- Created the public project repository.
-- Added project overview, intended workflow, security boundaries, and development plan.
-- No production extraction or cleaner integration is included in this baseline yet.
+- Connected the existing SAP Sales Cleaner v7 transformation and validation rules to SQLite-backed RAW extraction runs.
+- Added a **Run Cleaner for Selected Dates** action to the Excel Export tab.
+- Cleaner reads RAW records from SQLite and processes them in configured batches (25,000 rows by default); original RAW rows remain unchanged.
+- Stores cleaned records in `cleaned_sales_rows` and row-level validation exceptions in `validation_results`.
+- Persists export-customer codes in `export_customers` and carries the master across batches and subsequent runs so A/R credit memos can inherit Export classification.
+- CLEANED Excel export uses the cleaner's output columns rather than the raw SAP query columns.
+- Added an integration test covering cleaning, export-customer persistence and CLEANED Excel export.
+
+## v0.2.2 — Date-range and data-type Excel export
+
+- Added a dedicated Excel Export tab.
+- Users can select a from/to date range and RAW or CLEANED export type.
+- Export selection is resolved against completed SQLite extraction runs; no SAP query is run for export.
+- Excel date-like columns are converted to date-only values and formatted as `DD-MM-YYYY`.
+- Retained quick export of the last run for backward compatibility.
+- Cleaned export reports clearly when no cleaned rows exist; cleaner-to-SQLite integration was completed in v0.2.3.
+
+## v0.2.0 — SQLite-backed raw extraction
+
+- Added SQLite database initialization and run metadata.
+- Added RAW extraction storage with per-row hashes.
+- Changed HANA query retrieval to `fetchmany()` batches (25,000 rows by default).
+- Added streaming Excel export generated from SQLite using openpyxl write-only mode.
+- Added schema foundations for cleaned sales, validation, export customers and cancellation adjustments.
+- Preserved the existing SQL template and date substitution behaviour.
+- Added SQLite storage/export tests.
+
+## v0.1.0 — Initial release
+
+- Initial SAP HANA date-range extraction and Excel output workflow.

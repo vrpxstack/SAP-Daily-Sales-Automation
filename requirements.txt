@@ -1,8 +1,6 @@
-# Initial dependency manifest.
-# Add and pin runtime dependencies after the implementation is tested
-# against the supported Python version and SAP HANA client environment.
-#
-# Planned:
-# hdbcli
-# pandas
-# openpyxl
+pandas>=2.1
+openpyxl>=3.1
+xlsxwriter>=3.1
+numpy>=1.26
+hdbcli>=2.20
+python-dotenv>=1.0
