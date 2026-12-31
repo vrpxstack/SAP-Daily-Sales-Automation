@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.2.5 — Data Architecture and Document-Level Reconciliation
+
+- Added `src/migrations.py` (`DA-006`, `DA-007`) with forward-only `v1 → v2` schema migrations, `schema_migrations` audit table, and verified online pre-migration SQLite backups (`PRAGMA integrity_check` + temp file atomic replace). Failed backups abort migrations without modifying the database.
+- Added `src/reconciliation.py` (`DA-001`–`DA-005`) with Indian FY labeling (`fy_start_month`), deterministic document-line keying (`sap:{ObjType}:{DocEntry}:{LineNum}` primary with warned fallback), canonical payload hashing, idempotent incremental reconciliation (`new`, `updated`, `unchanged`, `cancelled`, `REINSTATED`), duplicate-key rejection, and strict cancellation guardrails (never cancels on partial runs; supports HANA `CANCELED = 'Y'` verification plus configurable `max_unverified_cancellation_pct` threshold).
+- Upgraded `src/sqlite_store.py` to store content-addressed RAW JSON once in `raw_payloads` with per-run links in `extraction_run_lines` (avoiding quadratic FY-to-date growth while retaining legacy `v1` `raw_sales_rows` intact as read-only archive after backfill).
+- Added typed indexed `sales_documents_current` table and `export_consolidated_fy_to_excel()` / `list_fy_labels()`, sharing one Excel writer helper across run-based and consolidated FY exports.
+- Added `HanaConnector.fetch_cancelled_doc_entries()` for parameterized `CANCELED = 'Y'` checks on `OINV` / `ORIN`, and added `SAP ObjType`, `SAP DocEntry`, `SAP LineNum` columns to `sql/Daily_Report_Template.example.sql`.
+- Added `reconciliation` settings in `src/config.py` and `config/config.example.json` (bumped to `0.2.5`), updated `src/run_scheduled.py` logging, and added passive schema-version display, reconciliation counts, and **Export Consolidated FY** button to `src/main.py`.
+- Fixed a leaked SQLite handle when `SalesDatabase.__init__` fails during migration.
+- Expanded automated tests from 21 to 32 passing tests (`tests/test_v025_reconciliation.py`).
+
 ## v0.2.4 — Database Location Management, Documentation, and Stabilization
 
 ### Step 0 stabilization fixes

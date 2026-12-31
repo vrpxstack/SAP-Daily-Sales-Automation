@@ -192,6 +192,35 @@ class HanaConnector:
         finally:
             cursor.close()
 
+    def fetch_cancelled_doc_entries(self, obj_type_doc_entries: dict[int, set[int]]) -> set[tuple[int, int]]:
+        """Query SAP HANA for DocEntry IDs explicitly marked CANCELED = 'Y'."""
+        table_map = {13: "OINV", 14: "ORIN"}
+        confirmed: set[tuple[int, int]] = set()
+        connection = self.connect()
+        cursor = connection.cursor()
+        try:
+            self._set_schema_on_cursor(cursor)
+            for obj_type, doc_entries in obj_type_doc_entries.items():
+                table = table_map.get(obj_type)
+                if not table or not doc_entries:
+                    continue
+                entries = sorted(int(entry) for entry in doc_entries)
+                for offset in range(0, len(entries), 500):
+                    chunk = entries[offset : offset + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    cursor.execute(
+                        f'SELECT "DocEntry" FROM {table} WHERE "CANCELED" = \'Y\' AND "DocEntry" IN ({placeholders})',
+                        tuple(chunk),
+                    )
+                    for (doc_entry,) in cursor.fetchall():
+                        confirmed.add((obj_type, int(doc_entry)))
+            return confirmed
+        except Exception as exc:
+            logger.exception("SAP HANA cancellation verification query failed.")
+            raise HanaConnectionError(f"SAP HANA cancellation check failed: {exc}") from exc
+        finally:
+            cursor.close()
+
     def close(self):
         if self.connection is not None:
             try:
