@@ -1,18 +1,39 @@
 {
   "hana": {
-    "host": "localhost",
+    "host": "<hana-host>",
     "port": 30015,
-    "database": "",
-    "user": "READ_ONLY_USER",
-    "credential_source": "windows_credential_manager"
+    "user": "<read-only-user>",
+    "schema": "<hana-schema>",
+    "password_env_file": "password.env",
+    "password_env_variable": "HANA_PASSWORD",
+    "connect_timeout": 30
   },
   "report": {
-    "sql_file": "sql/Daily_Report_Template.sql",
-    "date_format": "YYYY-MM-DD"
+    "name": "Daily Sales Report",
+    "sql_file": "sql/Daily_Report_Template.example.sql"
+  },
+  "database": {
+    "path": "database/sap_daily_sales.sqlite3",
+    "batch_size": 25000
+  },
+  "cleaner": {
+    "export_invoice_prefixes": ["EXP-"],
+    "interbranch_company_prefixes": ["Example Corp"],
+    "sample_customer_names": ["sales & distribution"],
+    "export_sample_suffix": "export",
+    "scrap_item_prefixes": ["SCP"],
+    "marketing_item_prefixes": ["MKT"]
   },
   "output": {
+    "base_directory": "output",
     "raw_directory": "output/Raw",
     "cleaned_directory": "output/Cleaned",
-    "validation_directory": "output/Validation"
+    "validation_directory": "output/Validation",
+    "timestamp_format": "%Y%m%d_%H%M%S"
+  },
+  "application": {
+    "name": "SAP Daily Sales Automation",
+    "version": "0.2.4",
+    "log_level": "INFO"
   }
 }
