@@ -72,6 +72,24 @@ def get_cleaner_rules(config: dict[str, Any]) -> dict[str, Any]:
     return rules
 
 
+def get_reconciliation_config(config: dict[str, Any]) -> dict[str, Any]:
+    raw = config.get("reconciliation", {})
+    if not isinstance(raw, dict):
+        raise ValueError("reconciliation configuration section must be a JSON object.")
+    fy_start_month = int(raw.get("fy_start_month", 4))
+    if not 1 <= fy_start_month <= 12:
+        raise ValueError("reconciliation.fy_start_month must be between 1 and 12.")
+    max_pct = float(raw.get("max_unverified_cancellation_pct", 10.0))
+    if not 0.0 <= max_pct <= 100.0:
+        raise ValueError("reconciliation.max_unverified_cancellation_pct must be between 0 and 100.")
+    return {
+        "fy_start_month": fy_start_month,
+        "max_unverified_cancellation_pct": max_pct,
+        "backup_before_migration": bool(raw.get("backup_before_migration", True)),
+        "backup_directory": raw.get("backup_directory", "database/backups"),
+    }
+
+
 def load_sql(config: dict[str, Any], project_root: Path = PROJECT_ROOT) -> str:
     sql_file = config.get("report", {}).get("sql_file", "sql/Daily_Report_Template.sql")
     sql_path = get_project_path(sql_file, project_root=project_root)
@@ -117,6 +135,7 @@ def run_pipeline(
         to_date,
         project_root,
         batch_size=batch_size,
+        reconciliation_config=get_reconciliation_config(cfg),
         progress_callback=lambda count: notify(f"Stored {count:,} raw records in SQLite..."),
     )
     cleaning = None

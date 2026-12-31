@@ -14,18 +14,23 @@ from config import (
     get_batch_size,
     get_cleaner_rules,
     get_project_path,
+    get_reconciliation_config,
     load_config,
     load_sql,
     prepare_sql,
     save_config,
 )
+from migrations import get_schema_version
 from sqlite_store import (
+    SalesDatabase,
     clean_database_runs,
     database_path,
+    export_consolidated_fy_to_excel,
     export_run_to_excel,
     export_runs_to_excel,
     extract_query_to_database,
     list_completed_runs,
+    list_fy_labels,
 )
 
 logger = logging.getLogger(__name__)
@@ -113,6 +118,7 @@ class SAPDailySalesApp(tk.Tk):
             self.export_button,
             self.clean_button,
             self.export_selected_button,
+            self.export_fy_button,
             self.save_db_button,
         ]
 
@@ -174,7 +180,9 @@ class SAPDailySalesApp(tk.Tk):
         self.clean_button = ttk.Button(button_row, text="Run Cleaner for Selected Dates", command=self.start_cleaner)
         self.clean_button.pack(side="left", padx=(0, 10))
         self.export_selected_button = ttk.Button(button_row, text="Export to Excel", command=self.export_selected_data)
-        self.export_selected_button.pack(side="left")
+        self.export_selected_button.pack(side="left", padx=(0, 10))
+        self.export_fy_button = ttk.Button(button_row, text="Export Consolidated FY", command=self.export_consolidated_fy)
+        self.export_fy_button.pack(side="left")
         ttk.Label(
             parent,
             text=(
@@ -288,8 +296,17 @@ class SAPDailySalesApp(tk.Tk):
 
     def refresh_database_location(self):
         try:
-            path = database_path(self.current_config(), PROJECT_ROOT)
-            self.database_location_var.set(str(path))
+            config = self.current_config()
+            path = database_path(config, PROJECT_ROOT)
+            schema_info = ""
+            if path.is_file():
+                conn = sqlite3.connect(str(path), timeout=5)
+                try:
+                    ver = get_schema_version(conn)
+                    schema_info = f" (schema v{ver})"
+                finally:
+                    conn.close()
+            self.database_location_var.set(f"{path}{schema_info}")
             self.database_new_location_var.set(str(path))
         except Exception as exc:
             self.database_location_var.set(f"Unable to read configuration: {exc}")
@@ -420,6 +437,7 @@ class SAPDailySalesApp(tk.Tk):
             self._schedule_ui(lambda: self.update_status("Loading configuration..."))
             config = load_config()
             batch_size = get_batch_size(config)
+            recon_config = get_reconciliation_config(config)
             self._schedule_ui(lambda: self.update_status("Loading SQL report..."))
             sql = prepare_sql(load_sql(config), from_date, to_date)
             self._schedule_ui(lambda: self.update_status("Connecting to SAP HANA..."))
@@ -435,16 +453,26 @@ class SAPDailySalesApp(tk.Tk):
                 to_date,
                 PROJECT_ROOT,
                 batch_size=batch_size,
+                reconciliation_config=recon_config,
                 progress_callback=lambda count: self._schedule_ui(
                     lambda n=count: self.update_status(f"Stored {n:,} raw records in SQLite...")
                 ),
             )
             result_payload = {**run_result, "from_date": from_date, "to_date": to_date}
+            recon = run_result.get("reconciliation") or {}
+            recon_text = ""
+            if recon:
+                recon_text = (
+                    f"\nReconciliation ({recon.get('mode')}, FY: {recon.get('fy_label') or 'Mixed'}):\n"
+                    f"  New: {recon.get('new_count', 0):,} | Updated: {recon.get('updated_count', 0):,} | "
+                    f"Unchanged: {recon.get('unchanged_count', 0):,} | Cancelled: {recon.get('cancelled_count', 0):,}\n"
+                )
             message = (
                 "Report extraction completed successfully.\n\n"
                 f"From Date: {from_date}\n"
                 f"To Date: {to_date}\n"
                 f"Records Stored: {run_result['row_count']:,}\n"
+                f"{recon_text}"
                 f"SQLite Database:\n{run_result['database_path']}\n"
                 f"Run ID: {run_result['run_id']}\n\n"
                 "No Excel file was created. Use 'Quick Export Last Run' "
@@ -622,6 +650,46 @@ class SAPDailySalesApp(tk.Tk):
                     f"Type: {data_type}\nRows exported: {count:,}\n"
                     f"Runs included: {len(run_ids)}\n\nFile:\n{path}"
                 ),
+            ),
+            daemon=True,
+        ).start()
+
+    def export_consolidated_fy(self):
+        if self.is_running:
+            messagebox.showwarning("Busy", "Another operation is already running.")
+            return
+        try:
+            config = self.current_config()
+            batch_size = get_batch_size(config)
+            db_path = database_path(config, PROJECT_ROOT)
+            fy_labels = list_fy_labels(db_path)
+            if not fy_labels:
+                messagebox.showwarning("No consolidated data", "No reconciled financial-year data exists yet. Run an extraction first.")
+                return
+            fy_label = fy_labels[0]
+            initial_dir = self._output_dir(config)
+        except Exception as exc:
+            messagebox.showerror("Excel Export Failed", str(exc))
+            return
+
+        suggested = f"Sales_Consolidated_{fy_label}.xlsx"
+        output_file = filedialog.asksaveasfilename(
+            title=f"Export Consolidated {fy_label} Sales",
+            initialdir=str(initial_dir),
+            initialfile=suggested,
+            defaultextension=".xlsx",
+            filetypes=[("Excel workbook", "*.xlsx")],
+        )
+        if not output_file:
+            return
+
+        self._set_busy(True)
+        self.update_status(f"Exporting consolidated active records for {fy_label}...")
+        threading.Thread(
+            target=self._export_worker,
+            args=(
+                lambda: export_consolidated_fy_to_excel(db_path, fy_label, output_file, batch_size),
+                lambda path, count: f"Financial Year: {fy_label}\nActive rows exported: {count:,}\n\nFile:\n{path}",
             ),
             daemon=True,
         ).start()
