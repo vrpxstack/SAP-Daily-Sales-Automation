@@ -16,6 +16,8 @@ For genuine binary .xls files only:
 SAP Unicode text exports saved with an .xls extension are read directly.
 """
 
+import hashlib
+import json
 from pathlib import Path
 import re
 import multiprocessing
@@ -24,6 +26,8 @@ from concurrent.futures.process import BrokenProcessPool
 
 import pandas as pd
 from datetime import datetime
+
+CLEANER_VERSION = "SAP_Sales_Cleaner_v7_Faster"
 
 
 TARGET_COLUMNS = [
@@ -471,6 +475,17 @@ def write_fast_excel_table(dataframe, output_path, sheet_name, table_name):
         worksheet.set_default_row(15)
     finally:
         workbook.close()
+
+
+def cleaner_rules_hash(rules=None) -> str:
+    """Return a deterministic SHA-256 hash of normalized cleaner classification rules."""
+    normalized = normalize_cleaner_rules(rules)
+    serializable = {
+        k: sorted(v) if isinstance(v, (set, frozenset)) else (list(v) if isinstance(v, tuple) else v)
+        for k, v in sorted(normalized.items())
+    }
+    raw = json.dumps(serializable, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def clean_dataframe(df, known_export_customer_codes=None, rules=None):

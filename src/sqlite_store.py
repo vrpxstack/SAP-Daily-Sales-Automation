@@ -3,30 +3,41 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import sqlite3
 import uuid
 from datetime import date, datetime
-from decimal import Decimal
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-SCHEMA_VERSION = 1
+try:
+    from migrations import CURRENT_SCHEMA_VERSION, get_schema_version, migrate_database
+    from reconciliation import (
+        build_doc_line_key,
+        canonical_payload_hash,
+        compute_fy_label,
+        fy_label_for_date,
+        is_full_fy_range,
+        json_value as _json_value,
+        reconcile_run,
+    )
+except ImportError:
+    from .migrations import CURRENT_SCHEMA_VERSION, get_schema_version, migrate_database
+    from .reconciliation import (
+        build_doc_line_key,
+        canonical_payload_hash,
+        compute_fy_label,
+        fy_label_for_date,
+        is_full_fy_range,
+        json_value as _json_value,
+        reconcile_run,
+    )
+
+SCHEMA_VERSION = CURRENT_SCHEMA_VERSION
 MAX_EXCEL_DATA_ROWS = 1_048_575
 _DUPLICATE_DETAIL_MSG = "Duplicate invoice/code/batch combination retained"
 
 logger = logging.getLogger(__name__)
-
-
-def _json_value(value: Any):
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    if isinstance(value, (datetime, date)):
-        return value.isoformat()
-    if isinstance(value, Decimal):
-        return str(value)
-    if isinstance(value, bytes):
-        return value.hex()
-    return str(value)
 
 
 def _validate_batch_size(batch_size: int) -> int:
@@ -44,18 +55,257 @@ def _import_cleaner_helpers():
     return clean_dataframe, clean_header, is_export_invoice_no
 
 
-class SalesDatabase:
-    """SQLite persistence for SAP extraction runs and derived cleaner outputs."""
+def _import_cleaner_metadata():
+    try:
+        from cleaner_engine import CLEANER_VERSION, cleaner_rules_hash
+    except ImportError:
+        from .cleaner_engine import CLEANER_VERSION, cleaner_rules_hash
+    return CLEANER_VERSION, cleaner_rules_hash
 
-    def __init__(self, path: Path | str):
+
+def _iso_date_str(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    text = str(value).strip()
+    if not text or text.lower() in ("nan", "none", "nat"):
+        return None
+    return text[:10] if len(text) >= 10 else text
+
+
+def _real_or_none(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _text_or_none(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.lower() in ("nan", "none", "nat"):
+        return None
+    return text
+
+
+def _sync_staged_run_to_current(
+    connection: sqlite3.Connection,
+    run_id: str,
+    cleaner_version: str,
+    rules_hash: str,
+    *,
+    fy_start_month: int = 4,
+    source_origin: str = "hana_auto",
+    chunk_size: int = 5000,
+) -> tuple[int, int]:
+    """Incrementally upsert typed rows from temp._stage_cleaned/_stage_validation into *_current tables."""
+    now_iso = datetime.now().astimezone().isoformat()
+    line_meta = {
+        row[0]: (row[1], row[2], row[3])
+        for row in connection.execute(
+            "SELECT source_row_number, doc_line_key, key_source, payload_hash "
+            "FROM extraction_run_lines WHERE run_id=?",
+            (run_id,),
+        ).fetchall()
+    }
+    if not line_meta:
+        return 0, 0
+
+    doc_state = {
+        row[0]: (row[1], row[2], row[3])
+        for row in connection.execute(
+            """SELECT s.doc_line_key, s.status, s.fy_label, s.cancelled_at
+               FROM sales_documents_current s
+               JOIN extraction_run_lines l ON l.doc_line_key = s.doc_line_key
+               WHERE l.run_id=?""",
+            (run_id,),
+        ).fetchall()
+    }
+    existing_current = {
+        row[0]: (row[1], row[2], row[3], row[4], row[5])
+        for row in connection.execute(
+            """SELECT c.doc_line_key, c.payload_hash, c.cleaned_hash, c.cleaner_version, c.rules_hash, c.status
+               FROM cleaned_sales_current c
+               JOIN extraction_run_lines l ON l.doc_line_key = c.doc_line_key
+               WHERE l.run_id=?""",
+            (run_id,),
+        ).fetchall()
+    }
+
+    cursor = connection.execute(
+        """SELECT c.source_row_number, c.row_json, c.row_hash, v.details_json
+           FROM temp._stage_cleaned c
+           LEFT JOIN temp._stage_validation v ON v.source_row_number = c.source_row_number
+           ORDER BY c.source_row_number"""
+    )
+    upserted = 0
+    skipped = 0
+    current_batch = []
+    validation_batch = []
+
+    while True:
+        rows = cursor.fetchmany(chunk_size)
+        if not rows:
+            break
+        for source_row_number, row_json, cleaned_hash, val_details_json in rows:
+            meta = line_meta.get(source_row_number)
+            if meta is None:
+                continue
+            doc_line_key, key_source, payload_hash = meta
+            status, fy_label, cancelled_at = doc_state.get(doc_line_key, ("ACTIVE", None, None))
+            prev = existing_current.get(doc_line_key)
+            if prev is not None and prev == (payload_hash, cleaned_hash, cleaner_version, rules_hash, status):
+                skipped += 1
+                continue
+
+            rec = json.loads(row_json)
+            inv_date = _iso_date_str(rec.get("Invoice Date"))
+            if fy_label is None and inv_date:
+                try:
+                    fy_label = fy_label_for_date(date.fromisoformat(inv_date), fy_start_month)
+                except ValueError:
+                    fy_label = None
+
+            current_batch.append((
+                doc_line_key, key_source, source_origin, fy_label, status,
+                _text_or_none(rec.get("Document Type")),
+                _text_or_none(rec.get("Party Code")),
+                _text_or_none(rec.get("Party Name")),
+                _text_or_none(rec.get("Sale Classification")),
+                _text_or_none(rec.get("Branch")),
+                _text_or_none(rec.get("Invoice No")),
+                _text_or_none(rec.get("Sale Type")),
+                _text_or_none(rec.get("Sale Nature")),
+                _text_or_none(rec.get("Sale Category")),
+                inv_date,
+                _text_or_none(rec.get("Invoice Month")),
+                _text_or_none(rec.get("Code")),
+                _text_or_none(rec.get("Family")),
+                _text_or_none(rec.get("HSNcode")),
+                _text_or_none(rec.get("Serial/Batch No.")),
+                _real_or_none(rec.get("Quantity")),
+                _text_or_none(rec.get("UOM")),
+                _real_or_none(rec.get("Amount")),
+                _real_or_none(rec.get("CGSTAmt")),
+                _real_or_none(rec.get("CGSTRate")),
+                _real_or_none(rec.get("SGSTAmt")),
+                _real_or_none(rec.get("SGSTRate")),
+                _real_or_none(rec.get("IGSTAmt")),
+                _real_or_none(rec.get("IGSTRate")),
+                _real_or_none(rec.get("Total GST Rate")),
+                _real_or_none(rec.get("Total Amount")),
+                _text_or_none(rec.get("Division")),
+                _text_or_none(rec.get("AR Credit Memo No & dt")),
+                payload_hash, cleaned_hash, cleaner_version, rules_hash,
+                run_id, now_iso, cancelled_at if status == "CANCELLED" else None,
+            ))
+
+            if val_details_json:
+                vrec = json.loads(val_details_json)
+                validation_batch.append((
+                    doc_line_key,
+                    int(vrec.get("Source Excel Row") or (source_row_number + 1)),
+                    _text_or_none(vrec.get("Invoice No")) or _text_or_none(rec.get("Invoice No")),
+                    _iso_date_str(vrec.get("Invoice Date")) or inv_date,
+                    _text_or_none(vrec.get("Party Code")) or _text_or_none(rec.get("Party Code")),
+                    _text_or_none(vrec.get("Code")) or _text_or_none(rec.get("Code")),
+                    _text_or_none(vrec.get("Serial/Batch No.")) or _text_or_none(rec.get("Serial/Batch No.")),
+                    _text_or_none(vrec.get("CGST Validation")) or "Pass",
+                    _text_or_none(vrec.get("SGST Validation")) or "Pass",
+                    _text_or_none(vrec.get("IGST Validation")) or "Pass",
+                    _text_or_none(vrec.get("Validation Status")) or "Review",
+                    _text_or_none(vrec.get("Validation Details")),
+                    1 if vrec.get("Duplicate Invoice/Item") else 0,
+                    _real_or_none(vrec.get("Reconciliation Difference")),
+                    _real_or_none(vrec.get("Original CGSTRate")),
+                    _real_or_none(vrec.get("Original SGSTRate")),
+                    _real_or_none(vrec.get("Original IGSTRate")),
+                    cleaner_version, rules_hash, run_id, now_iso,
+                ))
+            else:
+                validation_batch.append((
+                    doc_line_key,
+                    source_row_number + 1,
+                    _text_or_none(rec.get("Invoice No")),
+                    inv_date,
+                    _text_or_none(rec.get("Party Code")),
+                    _text_or_none(rec.get("Code")),
+                    _text_or_none(rec.get("Serial/Batch No.")),
+                    "Pass", "Pass", "Pass", "Pass", None, 0, 0.0,
+                    _real_or_none(rec.get("CGSTRate")),
+                    _real_or_none(rec.get("SGSTRate")),
+                    _real_or_none(rec.get("IGSTRate")),
+                    cleaner_version, rules_hash, run_id, now_iso,
+                ))
+            upserted += 1
+
+        if current_batch:
+            connection.executemany(
+                """INSERT OR REPLACE INTO cleaned_sales_current(
+                    doc_line_key, key_source, source_origin, fy_label, status,
+                    document_type, party_code, party_name, sale_classification, branch,
+                    invoice_no, sale_type, sale_nature, sale_category, invoice_date, invoice_month,
+                    product_code, product_family, hsn_code, serial_batch_no, quantity, uom,
+                    line_amount, cgst_amount, cgst_rate, sgst_amount, sgst_rate,
+                    igst_amount, igst_rate, total_gst_rate, total_amount, division, ar_credit_memo,
+                    payload_hash, cleaned_hash, cleaner_version, rules_hash, last_run_id,
+                    updated_at, cancelled_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                current_batch,
+            )
+            connection.executemany(
+                """INSERT OR REPLACE INTO cleaned_sales_validation_current(
+                    doc_line_key, source_excel_row, invoice_no, invoice_date, party_code,
+                    product_code, serial_batch_no, cgst_validation, sgst_validation, igst_validation,
+                    validation_status, validation_details, duplicate_invoice_item,
+                    reconciliation_difference, original_cgst_rate, original_sgst_rate, original_igst_rate,
+                    cleaner_version, rules_hash, last_run_id, updated_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                validation_batch,
+            )
+            current_batch.clear()
+            validation_batch.clear()
+
+    return upserted, skipped
+
+
+class SalesDatabase:
+    """SQLite persistence for SAP extraction runs, content-addressed RAW history, and FY state."""
+
+    def __init__(
+        self,
+        path: Path | str,
+        *,
+        backup_before_migration: bool = True,
+        backup_dir: Path | str | None = None,
+        fy_start_month: int = 4,
+    ):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.connection = sqlite3.connect(self.path, timeout=60)
-        self.connection.execute("PRAGMA foreign_keys = ON")
-        self.connection.execute("PRAGMA journal_mode = WAL")
-        self.connection.execute("PRAGMA synchronous = NORMAL")
-        self.connection.execute("PRAGMA busy_timeout = 60000")
-        self._initialize()
+        try:
+            self.connection.execute("PRAGMA foreign_keys = ON")
+            self.connection.execute("PRAGMA journal_mode = WAL")
+            self.connection.execute("PRAGMA synchronous = NORMAL")
+            self.connection.execute("PRAGMA busy_timeout = 60000")
+            self.migration_info = migrate_database(
+                self.connection,
+                self.path,
+                backup_before_migration=backup_before_migration,
+                backup_dir=backup_dir,
+                fy_start_month=fy_start_month,
+            )
+            self.schema_version = get_schema_version(self.connection)
+        except Exception:
+            self.connection.close()
+            raise
 
     def __enter__(self) -> "SalesDatabase":
         return self
@@ -64,87 +314,25 @@ class SalesDatabase:
         self.close()
         return False
 
-    def _initialize(self):
-        self.connection.executescript("""
-        CREATE TABLE IF NOT EXISTS schema_metadata (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS extraction_runs (
-            run_id TEXT PRIMARY KEY,
-            report_name TEXT NOT NULL,
-            from_date TEXT NOT NULL,
-            to_date TEXT NOT NULL,
-            started_at TEXT NOT NULL,
-            completed_at TEXT,
-            status TEXT NOT NULL,
-            row_count INTEGER NOT NULL DEFAULT 0,
-            source_columns_json TEXT,
-            error_text TEXT
-        );
-        CREATE TABLE IF NOT EXISTS raw_sales_rows (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            run_id TEXT NOT NULL REFERENCES extraction_runs(run_id),
-            source_row_number INTEGER NOT NULL,
-            row_json TEXT NOT NULL,
-            row_hash TEXT NOT NULL,
-            UNIQUE(run_id, source_row_number)
-        );
-        CREATE INDEX IF NOT EXISTS idx_raw_sales_run ON raw_sales_rows(run_id, id);
-        CREATE TABLE IF NOT EXISTS cleaned_sales_rows (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            run_id TEXT NOT NULL REFERENCES extraction_runs(run_id),
-            source_row_number INTEGER NOT NULL,
-            row_json TEXT NOT NULL,
-            row_hash TEXT NOT NULL,
-            UNIQUE(run_id, source_row_number)
-        );
-        CREATE TABLE IF NOT EXISTS validation_results (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            run_id TEXT NOT NULL REFERENCES extraction_runs(run_id),
-            source_row_number INTEGER NOT NULL,
-            severity TEXT NOT NULL,
-            field_name TEXT,
-            message TEXT NOT NULL,
-            details_json TEXT
-        );
-        CREATE TABLE IF NOT EXISTS export_customers (
-            party_code TEXT PRIMARY KEY,
-            party_name TEXT,
-            first_seen_date TEXT,
-            last_seen_date TEXT,
-            source_run_id TEXT REFERENCES extraction_runs(run_id)
-        );
-        CREATE TABLE IF NOT EXISTS cancellation_adjustments (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            source_run_id TEXT NOT NULL REFERENCES extraction_runs(run_id),
-            document_type TEXT,
-            document_number TEXT NOT NULL,
-            document_date TEXT,
-            adjustment_type TEXT NOT NULL,
-            detected_at TEXT NOT NULL,
-            details_json TEXT,
-            UNIQUE(source_run_id, document_type, document_number, adjustment_type)
-        );
-        CREATE INDEX IF NOT EXISTS idx_runs_dates ON extraction_runs(from_date, to_date, status);
-        CREATE INDEX IF NOT EXISTS idx_cleaned_sales_run ON cleaned_sales_rows(run_id, id);
-        CREATE INDEX IF NOT EXISTS idx_validation_run ON validation_results(run_id, source_row_number);
-        """)
-        current = self.connection.execute(
-            "SELECT value FROM schema_metadata WHERE key='schema_version'"
-        ).fetchone()
-        if not current or current[0] != str(SCHEMA_VERSION):
-            with self.connection:
-                self.connection.execute(
-                    "INSERT OR REPLACE INTO schema_metadata(key,value) VALUES('schema_version',?)",
-                    (str(SCHEMA_VERSION),),
-                )
-
-    def begin_run(self, report_name: str, from_date: date, to_date: date, columns: Sequence[str]) -> str:
+    def begin_run(
+        self,
+        report_name: str,
+        from_date: date,
+        to_date: date,
+        columns: Sequence[str],
+        fy_start_month: int = 4,
+    ) -> str:
         run_id = uuid.uuid4().hex
+        fy_label = compute_fy_label(from_date, to_date, fy_start_month)
+        full_fy = 1 if is_full_fy_range(from_date, to_date, fy_start_month) else 0
         with self.connection:
             self.connection.execute(
-                "INSERT INTO extraction_runs(run_id,report_name,from_date,to_date,started_at,status,source_columns_json) VALUES(?,?,?,?,?,?,?)",
+                """
+                INSERT INTO extraction_runs(
+                    run_id, report_name, from_date, to_date, started_at,
+                    status, source_columns_json, fy_label, is_full_fy
+                ) VALUES(?,?,?,?,?,?,?,?,?)
+                """,
                 (
                     run_id,
                     report_name,
@@ -153,28 +341,37 @@ class SalesDatabase:
                     datetime.now().astimezone().isoformat(),
                     "RUNNING",
                     json.dumps(list(columns)),
+                    fy_label,
+                    full_fy,
                 ),
             )
         return run_id
 
     def insert_rows(self, run_id: str, start_row: int, columns: Sequence[str], rows: Iterable[Sequence[Any]]) -> int:
-        payload = []
+        now_iso = datetime.now().astimezone().isoformat()
+        payloads = []
+        links = []
         for offset, row in enumerate(rows):
-            values = [_json_value(v) for v in row]
-            serialized = json.dumps(dict(zip(columns, values)), ensure_ascii=False, separators=(",", ":"))
-            digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
-            payload.append((run_id, start_row + offset, serialized, digest))
-        if payload:
+            row_dict = dict(zip(columns, [_json_value(v) for v in row]))
+            canonical_json, payload_hash = canonical_payload_hash(row_dict)
+            doc_line_key, key_source = build_doc_line_key(row_dict)
+            payloads.append((payload_hash, canonical_json, run_id, now_iso))
+            links.append((run_id, start_row + offset, doc_line_key, key_source, payload_hash))
+        if links:
             with self.connection:
                 self.connection.executemany(
-                    "INSERT INTO raw_sales_rows(run_id,source_row_number,row_json,row_hash) VALUES(?,?,?,?)",
-                    payload,
+                    "INSERT OR IGNORE INTO raw_payloads(payload_hash,row_json,first_seen_run_id,created_at) VALUES(?,?,?,?)",
+                    payloads,
+                )
+                self.connection.executemany(
+                    "INSERT INTO extraction_run_lines(run_id,source_row_number,doc_line_key,key_source,payload_hash) VALUES(?,?,?,?,?)",
+                    links,
                 )
                 self.connection.execute(
                     "UPDATE extraction_runs SET row_count=row_count+? WHERE run_id=?",
-                    (len(payload), run_id),
+                    (len(links), run_id),
                 )
-        return len(payload)
+        return len(links)
 
     def finish_run(self, run_id: str, status: str, error_text: str | None = None):
         with self.connection:
@@ -192,7 +389,13 @@ class SalesDatabase:
     def iter_run_rows(self, run_id: str, batch_size: int = 25000):
         batch_size = _validate_batch_size(batch_size)
         cursor = self.connection.execute(
-            "SELECT row_json FROM raw_sales_rows WHERE run_id=? ORDER BY source_row_number",
+            """
+            SELECT p.row_json
+            FROM extraction_run_lines l
+            JOIN raw_payloads p ON p.payload_hash = l.payload_hash
+            WHERE l.run_id=?
+            ORDER BY l.source_row_number
+            """,
             (run_id,),
         )
         while True:
@@ -205,7 +408,13 @@ class SalesDatabase:
     def iter_run_rows_with_numbers(self, run_id: str, batch_size: int = 25000):
         batch_size = _validate_batch_size(batch_size)
         cursor = self.connection.execute(
-            "SELECT source_row_number, row_json FROM raw_sales_rows WHERE run_id=? ORDER BY source_row_number",
+            """
+            SELECT l.source_row_number, p.row_json
+            FROM extraction_run_lines l
+            JOIN raw_payloads p ON p.payload_hash = l.payload_hash
+            WHERE l.run_id=?
+            ORDER BY l.source_row_number
+            """,
             (run_id,),
         )
         while True:
@@ -281,20 +490,47 @@ def database_path(config: dict, project_root: Path) -> Path:
     return path if path.is_absolute() else project_root / path
 
 
-def extract_query_to_database(config: dict, sql: str, from_date: date, to_date: date,
-                              project_root: Path, batch_size: int = 25000,
-                              progress_callback=None):
+def _resolve_backup_dir(reconciliation_config: dict | None, project_root: Path) -> Path | None:
+    if not reconciliation_config or not reconciliation_config.get("backup_directory"):
+        return None
+    raw = Path(reconciliation_config["backup_directory"])
+    return raw if raw.is_absolute() else project_root / raw
+
+
+def extract_query_to_database(
+    config: dict,
+    sql: str,
+    from_date: date,
+    to_date: date,
+    project_root: Path,
+    batch_size: int = 25000,
+    progress_callback=None,
+    reconcile: bool = True,
+    reconciliation_config: dict | None = None,
+):
     batch_size = _validate_batch_size(batch_size)
     try:
         from hana_connector import HanaConnector
     except ImportError:
         from .hana_connector import HanaConnector
+
+    recon_cfg = reconciliation_config if reconciliation_config is not None else config.get("reconciliation", {})
+    fy_start_month = int(recon_cfg.get("fy_start_month", 4))
+    max_cancel_pct = float(recon_cfg.get("max_unverified_cancellation_pct", 10.0))
+    backup_before_migration = bool(recon_cfg.get("backup_before_migration", True))
+    backup_dir = _resolve_backup_dir(recon_cfg, project_root)
+
     # Validate HANA config and credentials before creating the SQLite file.
     connector = HanaConnector(config, project_root=project_root)
     db_path = database_path(config, project_root)
     run_id = None
     total = 0
-    with SalesDatabase(db_path) as store:
+    with SalesDatabase(
+        db_path,
+        backup_before_migration=backup_before_migration,
+        backup_dir=backup_dir,
+        fy_start_month=fy_start_month,
+    ) as store:
         try:
             connector.connect()
             stream = connector.stream_query(sql, batch_size=batch_size)
@@ -304,7 +540,7 @@ def extract_query_to_database(config: dict, sql: str, from_date: date, to_date: 
                     columns = batch_columns
                     run_id = store.begin_run(
                         config.get("report", {}).get("name", "Daily Sales Report"),
-                        from_date, to_date, columns,
+                        from_date, to_date, columns, fy_start_month=fy_start_month,
                     )
                     continue
                 if rows:
@@ -315,11 +551,33 @@ def extract_query_to_database(config: dict, sql: str, from_date: date, to_date: 
             if run_id is None:
                 raise RuntimeError("SAP HANA returned no result-set metadata.")
             store.finish_run(run_id, "COMPLETED")
-            return {"run_id": run_id, "row_count": total, "database_path": db_path, "columns": columns}
+            recon_summary = None
+            if reconcile:
+                checker = (
+                    connector.fetch_cancelled_doc_entries
+                    if is_full_fy_range(from_date, to_date, fy_start_month)
+                    else None
+                )
+                recon_summary = reconcile_run(
+                    store.connection,
+                    run_id,
+                    fy_start_month=fy_start_month,
+                    max_unverified_cancellation_pct=max_cancel_pct,
+                    cancelled_checker=checker,
+                )
+            return {
+                "run_id": run_id,
+                "row_count": total,
+                "database_path": db_path,
+                "columns": columns,
+                "reconciliation": recon_summary,
+            }
         except Exception as exc:
             if run_id:
                 try:
-                    store.finish_run(run_id, "FAILED", str(exc))
+                    current = store.get_run(run_id)
+                    if current and current[6] == "RUNNING":
+                        store.finish_run(run_id, "FAILED", str(exc))
                 except Exception:
                     logger.exception("Failed to mark extraction run %s as FAILED.", run_id)
             raise
@@ -487,14 +745,23 @@ def _flag_cross_batch_duplicates(connection: sqlite3.Connection) -> None:
 
 
 def clean_database_runs(db_path: Path | str, run_ids: Sequence[str], batch_size: int = 25000,
-                        progress_callback=None, cleaner_rules=None):
+                        progress_callback=None, cleaner_rules=None, fy_start_month: int = 4):
     """Clean selected RAW runs atomically using SAP Sales Cleaner v7 rules without Excel round-trips."""
     batch_size = _validate_batch_size(batch_size)
     if not run_ids:
         raise ValueError("Select at least one completed extraction run to clean.")
     clean_dataframe, clean_header, is_export_invoice_no = _import_cleaner_helpers()
+    cleaner_version, cleaner_rules_hash = _import_cleaner_metadata()
+    rules_hash = cleaner_rules_hash(cleaner_rules)
     export_prefixes = cleaner_rules.get("export_invoice_prefixes") if isinstance(cleaner_rules, dict) else None
-    totals = {"runs": 0, "source_rows": 0, "cleaned_rows": 0, "review_rows": 0}
+    totals = {
+        "runs": 0,
+        "source_rows": 0,
+        "cleaned_rows": 0,
+        "review_rows": 0,
+        "current_upserted": 0,
+        "current_skipped": 0,
+    }
     with SalesDatabase(db_path) as db:
         try:
             for run_id in run_ids:
@@ -577,11 +844,20 @@ def clean_database_runs(db_path: Path | str, run_ids: Sequence[str], batch_size:
                             "last_seen_date=excluded.last_seen_date, source_run_id=excluded.source_run_id",
                             upsert_values,
                         )
+                    cur_upserted, cur_skipped = _sync_staged_run_to_current(
+                        db.connection,
+                        run_id,
+                        cleaner_version,
+                        rules_hash,
+                        fy_start_month=fy_start_month,
+                    )
 
                 totals["runs"] += 1
                 totals["source_rows"] += run_source_rows
                 totals["cleaned_rows"] += run_cleaned_rows
                 totals["review_rows"] += run_review_rows
+                totals["current_upserted"] += cur_upserted
+                totals["current_skipped"] += cur_skipped
                 if progress_callback:
                     progress_callback(run_id, totals.copy())
             return totals
@@ -601,24 +877,65 @@ def list_completed_runs(db_path: Path | str, from_date: date, to_date: date):
         ).fetchall()
 
 
-def export_runs_to_excel(db_path: Path | str, run_ids: Sequence[str],
-                         output_file: Path | str, data_type: str = "RAW",
-                         batch_size: int = 25000):
-    """Stream selected RAW or CLEANED rows from SQLite to an Excel workbook.
+def list_fy_labels(db_path: Path | str) -> list[str]:
+    """Return available financial-year labels in the consolidated dataset, newest first."""
+    with SalesDatabase(db_path) as db:
+        rows = db.connection.execute(
+            "SELECT DISTINCT fy_label FROM sales_documents_current WHERE fy_label IS NOT NULL ORDER BY fy_label DESC"
+        ).fetchall()
+        return [row[0] for row in rows]
 
-    Date-like values are written as date-only values and formatted DD-MM-YYYY.
-    Strings beginning with '=' are written explicitly as text to prevent formula injection.
-    """
+
+def _write_rows_to_excel(
+    columns: Sequence[str],
+    row_dicts: Iterable[dict[str, Any]],
+    output_file: Path | str,
+    sheet_name: str,
+) -> tuple[Path, int]:
     from openpyxl import Workbook
     from openpyxl.cell import WriteOnlyCell
 
+    output_path = Path(output_file)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    workbook = Workbook(write_only=True)
+    sheet = workbook.create_sheet(sheet_name)
+    sheet.append(list(columns))
+    date_columns = {c for c in columns if "date" in c.lower()}
+    total = 0
+    for row in row_dicts:
+        cells = []
+        for column in columns:
+            value = row.get(column)
+            if column in date_columns and isinstance(value, str):
+                try:
+                    value = datetime.fromisoformat(value.replace("Z", "+00:00")).date()
+                except ValueError:
+                    try:
+                        value = date.fromisoformat(value[:10])
+                    except ValueError:
+                        pass
+            cell = WriteOnlyCell(sheet, value=value)
+            if isinstance(value, str) and value.startswith("="):
+                cell.data_type = "s"
+            elif column in date_columns and isinstance(value, date):
+                cell.number_format = "DD-MM-YYYY"
+            cells.append(cell)
+        sheet.append(cells)
+        total += 1
+    workbook.save(output_path)
+    return output_path, total
+
+
+def export_runs_to_excel(db_path: Path | str, run_ids: Sequence[str],
+                         output_file: Path | str, data_type: str = "RAW",
+                         batch_size: int = 25000):
+    """Stream selected RAW or CLEANED rows from SQLite to an Excel workbook."""
     batch_size = _validate_batch_size(batch_size)
     if data_type not in {"RAW", "CLEANED"}:
         raise ValueError("data_type must be RAW or CLEANED")
     if not run_ids:
         raise ValueError("No completed extraction runs found for the selected dates.")
 
-    table = "raw_sales_rows" if data_type == "RAW" else "cleaned_sales_rows"
     placeholders = ",".join("?" for _ in run_ids)
     with SalesDatabase(db_path) as db:
         run_meta = db.connection.execute(
@@ -637,12 +954,19 @@ def export_runs_to_excel(db_path: Path | str, run_ids: Sequence[str],
                 + ", ".join(missing_or_incomplete)
             )
 
-        row_total = db.connection.execute(
-            f"SELECT COUNT(*) FROM {table} WHERE run_id IN ({placeholders})",
-            tuple(run_ids),
-        ).fetchone()[0]
-        if data_type == "CLEANED" and row_total == 0:
-            raise ValueError("No cleaned records exist for the selected runs. Run the cleaner first.")
+        if data_type == "CLEANED":
+            row_total = db.connection.execute(
+                f"SELECT COUNT(*) FROM cleaned_sales_rows WHERE run_id IN ({placeholders})",
+                tuple(run_ids),
+            ).fetchone()[0]
+            if row_total == 0:
+                raise ValueError("No cleaned records exist for the selected runs. Run the cleaner first.")
+        else:
+            row_total = db.connection.execute(
+                f"SELECT COUNT(*) FROM extraction_run_lines WHERE run_id IN ({placeholders})",
+                tuple(run_ids),
+            ).fetchone()[0]
+
         if row_total > MAX_EXCEL_DATA_ROWS:
             raise ValueError(
                 f"Export has {row_total:,} data rows, exceeding Excel's "
@@ -665,44 +989,106 @@ def export_runs_to_excel(db_path: Path | str, run_ids: Sequence[str],
                         seen_cols.add(col)
                         columns.append(col)
 
-        output_file = Path(output_file)
-        output_file.parent.mkdir(parents=True, exist_ok=True)
-        workbook = Workbook(write_only=True)
-        sheet = workbook.create_sheet(data_type.title() + " Sales")
-        sheet.append(columns)
-        date_columns = {c for c in columns if "date" in c.lower()}
-        total = 0
-        for run_id in run_ids:
+        def _iter_rows():
+            for run_id in run_ids:
+                if data_type == "CLEANED":
+                    cursor = db.connection.execute(
+                        "SELECT row_json FROM cleaned_sales_rows WHERE run_id=? ORDER BY source_row_number",
+                        (run_id,),
+                    )
+                else:
+                    cursor = db.connection.execute(
+                        """
+                        SELECT p.row_json
+                        FROM extraction_run_lines l
+                        JOIN raw_payloads p ON p.payload_hash = l.payload_hash
+                        WHERE l.run_id=?
+                        ORDER BY l.source_row_number
+                        """,
+                        (run_id,),
+                    )
+                while True:
+                    batch = cursor.fetchmany(batch_size)
+                    if not batch:
+                        break
+                    for (payload,) in batch:
+                        yield json.loads(payload)
+
+        return _write_rows_to_excel(columns, _iter_rows(), output_file, data_type.title() + " Sales")
+
+
+def export_consolidated_fy_to_excel(
+    db_path: Path | str,
+    fy_label: str,
+    output_file: Path | str,
+    batch_size: int = 25000,
+):
+    """Export all ACTIVE consolidated records for one financial year from sales_documents_current."""
+    batch_size = _validate_batch_size(batch_size)
+    if not fy_label or not fy_label.strip():
+        raise ValueError("Select a financial year label to export.")
+    with SalesDatabase(db_path) as db:
+        row_total = db.connection.execute(
+            "SELECT COUNT(*) FROM sales_documents_current WHERE fy_label=? AND status='ACTIVE'",
+            (fy_label,),
+        ).fetchone()[0]
+        if row_total == 0:
+            raise ValueError(f"No active consolidated records found for {fy_label}.")
+        if row_total > MAX_EXCEL_DATA_ROWS:
+            raise ValueError(
+                f"Consolidated export for {fy_label} has {row_total:,} data rows, exceeding Excel's "
+                f"{MAX_EXCEL_DATA_ROWS:,}-row worksheet limit."
+            )
+
+        run_col_rows = db.connection.execute(
+            """
+            SELECT DISTINCT r.source_columns_json
+            FROM sales_documents_current c
+            JOIN extraction_runs r ON r.run_id = c.last_run_id
+            WHERE c.fy_label=? AND c.status='ACTIVE' AND r.source_columns_json IS NOT NULL
+            ORDER BY r.started_at
+            """,
+            (fy_label,),
+        ).fetchall()
+        columns: list[str] = []
+        seen_cols: set[str] = set()
+        for (col_json,) in run_col_rows:
+            for col in json.loads(col_json):
+                if col not in seen_cols:
+                    seen_cols.add(col)
+                    columns.append(col)
+        if not columns:
+            sample = db.connection.execute(
+                """
+                SELECT p.row_json
+                FROM sales_documents_current c
+                JOIN raw_payloads p ON p.payload_hash = c.payload_hash
+                WHERE c.fy_label=? AND c.status='ACTIVE'
+                LIMIT 1
+                """,
+                (fy_label,),
+            ).fetchone()
+            columns = list(json.loads(sample[0]).keys())
+
+        def _iter_rows():
             cursor = db.connection.execute(
-                f"SELECT row_json FROM {table} WHERE run_id=? ORDER BY source_row_number", (run_id,)
+                """
+                SELECT p.row_json
+                FROM sales_documents_current c
+                JOIN raw_payloads p ON p.payload_hash = c.payload_hash
+                WHERE c.fy_label=? AND c.status='ACTIVE'
+                ORDER BY c.invoice_date, c.invoice_no, c.doc_line_key
+                """,
+                (fy_label,),
             )
             while True:
                 batch = cursor.fetchmany(batch_size)
                 if not batch:
                     break
                 for (payload,) in batch:
-                    row = json.loads(payload)
-                    cells = []
-                    for column in columns:
-                        value = row.get(column)
-                        if column in date_columns and isinstance(value, str):
-                            try:
-                                value = datetime.fromisoformat(value.replace("Z", "+00:00")).date()
-                            except ValueError:
-                                try:
-                                    value = date.fromisoformat(value[:10])
-                                except ValueError:
-                                    pass
-                        cell = WriteOnlyCell(sheet, value=value)
-                        if isinstance(value, str) and value.startswith("="):
-                            cell.data_type = "s"
-                        elif column in date_columns and isinstance(value, date):
-                            cell.number_format = "DD-MM-YYYY"
-                        cells.append(cell)
-                    sheet.append(cells)
-                total += len(batch)
-        workbook.save(output_file)
-        return output_file, total
+                    yield json.loads(payload)
+
+        return _write_rows_to_excel(columns, _iter_rows(), output_file, f"{fy_label} Sales")
 
 
 def export_run_to_excel(db_path: Path | str, run_id: str, output_file: Path | str,

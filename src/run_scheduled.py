@@ -28,10 +28,15 @@ def main():
         )
         extraction = result["extraction"]
         cleaning = result["cleaning"]
+        recon = extraction.get("reconciliation") or {}
         logging.info(
-            "Completed run_id=%s raw_rows=%s cleaned_rows=%s review_rows=%s db=%s",
+            "Completed run_id=%s raw_rows=%s recon_new=%s recon_updated=%s recon_unchanged=%s recon_cancelled=%s cleaned_rows=%s review_rows=%s db=%s",
             extraction["run_id"],
             extraction["row_count"],
+            recon.get("new_count", 0),
+            recon.get("updated_count", 0),
+            recon.get("unchanged_count", 0),
+            recon.get("cancelled_count", 0),
             cleaning["cleaned_rows"] if cleaning else 0,
             cleaning["review_rows"] if cleaning else 0,
             extraction["database_path"],

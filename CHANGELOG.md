@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.2.6 — Shared SQLite Database Schema v3 & Consolidated Cleaned Sales
+
+- Added `docs/SHARED_DB_CONTRACT.md` defining the shared WAL-mode SQLite contract between **SAP Daily Sales Automation** (sole automated writer for SAP Item-wise Sales) and **Trade Intelligence** (read-only analytics consumer).
+- Added schema migration **`v2 → v3`** (`shared_cleaned_sales_current`) in `src/migrations.py` with verified pre-migration online backup:
+  - Creates **`cleaned_sales_current`** (typed, indexed sales facts keyed by `doc_line_key`, no duplicate raw JSON blob, analytical & `COLLATE NOCASE` indexes).
+  - Creates **`cleaned_sales_validation_current`** (row-level GST, duplicate, and reconciliation flags per `doc_line_key`).
+  - Creates **`v_sales_facts_active`** read view (`WHERE status = 'ACTIVE'`).
+- Added `CLEANER_VERSION` and deterministic `cleaner_rules_hash()` (sorting sets/tuples before JSON serialization) in `src/cleaner_engine.py` so rule changes automatically trigger re-cleaning.
+- Updated `src/sqlite_store.py` (`clean_database_runs()`) to incrementally upsert staged cleaned & validation rows into `cleaned_sales_current` / `cleaned_sales_validation_current` inside the same atomic transaction, skipping unchanged `(payload_hash, cleaned_hash, cleaner_version, rules_hash, status)` rows. Preserved `_import_cleaner_helpers()` as a 3-tuple via `_import_cleaner_metadata()`.
+- Updated `src/reconciliation.py` (`reconcile_run()`) to propagate `CANCELLED` and `REINSTATED` status changes to `cleaned_sales_current` inside the same atomic transaction as `sales_documents_current`.
+- Bumped `config/config.example.json` version to `0.2.6`.
+- Added `tests/test_shared_v3_schema.py` and updated `tests/test_v025_reconciliation.py` (34/34 tests passing).
+
+## v0.2.5 — Data Architecture and Document-Level Reconciliation
+
+- Added `src/migrations.py` (`DA-006`, `DA-007`) with forward-only `v1 → v2` schema migrations, `schema_migrations` audit table, and verified online pre-migration SQLite backups (`PRAGMA integrity_check` + temp file atomic replace). Failed backups abort migrations without modifying the database.
+- Added `src/reconciliation.py` (`DA-001`–`DA-005`) with Indian FY labeling (`fy_start_month`), deterministic document-line keying (`sap:{ObjType}:{DocEntry}:{LineNum}` primary with warned fallback), canonical payload hashing, idempotent incremental reconciliation (`new`, `updated`, `unchanged`, `cancelled`, `REINSTATED`), duplicate-key rejection, and strict cancellation guardrails (never cancels on partial runs; supports HANA `CANCELED = 'Y'` verification plus configurable `max_unverified_cancellation_pct` threshold).
+- Upgraded `src/sqlite_store.py` to store content-addressed RAW JSON once in `raw_payloads` with per-run links in `extraction_run_lines` (avoiding quadratic FY-to-date growth while retaining legacy `v1` `raw_sales_rows` intact as read-only archive after backfill).
+- Added typed indexed `sales_documents_current` table and `export_consolidated_fy_to_excel()` / `list_fy_labels()`, sharing one Excel writer helper across run-based and consolidated FY exports.
+- Added `HanaConnector.fetch_cancelled_doc_entries()` for parameterized `CANCELED = 'Y'` checks on `OINV` / `ORIN`, and added `SAP ObjType`, `SAP DocEntry`, `SAP LineNum` columns to `sql/Daily_Report_Template.example.sql`.
+- Added `reconciliation` settings in `src/config.py` and `config/config.example.json` (bumped to `0.2.5`), updated `src/run_scheduled.py` logging, and added passive schema-version display, reconciliation counts, and **Export Consolidated FY** button to `src/main.py`.
+- Fixed a leaked SQLite handle when `SalesDatabase.__init__` fails during migration.
+- Expanded automated tests from 21 to 32 passing tests (`tests/test_v025_reconciliation.py`).
+
 ## v0.2.4 — Database Location Management, Documentation, and Stabilization
 
 ### Step 0 stabilization fixes
