@@ -206,6 +206,7 @@ def parse_invoice_dates(series):
             text.loc[is_other],
             errors="coerce",
             dayfirst=True,
+            format="mixed",
         )
         parsed.loc[is_other] = other_dates.astype("datetime64[ns]")
     return parsed

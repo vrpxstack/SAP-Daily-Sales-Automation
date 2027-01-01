@@ -86,7 +86,7 @@ class HanaConnectorTests(unittest.TestCase):
             with self.assertRaises(mod.HanaConnectionError):
                 mod.HanaConnector({"hana": {**cfg["hana"], "connect_timeout": 0}}, project_root=root)
 
-            cleaned_sql = connector._prepare_sql('-- comment\nSET SCHEMA "MY_SCHEMA";\nSELECT 1')
+            cleaned_sql = connector._prepare_sql('-- comment\nSET SCHEMA "MY_SCHEMA";\nSELECT 1;')
             self.assertEqual(cleaned_sql, "SELECT 1")
 
     def test_run_scheduled_imports_cleanly(self):

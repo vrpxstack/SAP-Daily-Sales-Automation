@@ -127,6 +127,8 @@ class HanaConnector:
         if not sql or not sql.strip():
             raise ValueError("SQL query cannot be empty.")
         sql_to_execute = _LEADING_COMMENTS_AND_SCHEMA_RE.sub("", sql, count=1).strip()
+        if sql_to_execute.endswith(";"):
+            sql_to_execute = sql_to_execute[:-1].strip()
         if not sql_to_execute:
             raise ValueError("SQL query is empty after schema removal.")
         return sql_to_execute

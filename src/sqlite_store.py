@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import logging
 import math
+import os
 import sqlite3
+import tempfile
 import uuid
 from datetime import date, datetime
 from pathlib import Path
@@ -347,14 +350,25 @@ class SalesDatabase:
             )
         return run_id
 
-    def insert_rows(self, run_id: str, start_row: int, columns: Sequence[str], rows: Iterable[Sequence[Any]]) -> int:
+    def insert_rows(
+        self,
+        run_id: str,
+        start_row: int,
+        columns: Sequence[str],
+        rows: Iterable[Sequence[Any]],
+        *,
+        is_sales: bool = True,
+    ) -> int:
         now_iso = datetime.now().astimezone().isoformat()
         payloads = []
         links = []
         for offset, row in enumerate(rows):
             row_dict = dict(zip(columns, [_json_value(v) for v in row]))
             canonical_json, payload_hash = canonical_payload_hash(row_dict)
-            doc_line_key, key_source = build_doc_line_key(row_dict)
+            if is_sales:
+                doc_line_key, key_source = build_doc_line_key(row_dict)
+            else:
+                doc_line_key, key_source = f"raw:{payload_hash}", "raw_payload"
             payloads.append((payload_hash, canonical_json, run_id, now_iso))
             links.append((run_id, start_row + offset, doc_line_key, key_source, payload_hash))
         if links:
@@ -507,6 +521,8 @@ def extract_query_to_database(
     progress_callback=None,
     reconcile: bool = True,
     reconciliation_config: dict | None = None,
+    report_name: str | None = None,
+    is_sales: bool = True,
 ):
     batch_size = _validate_batch_size(batch_size)
     try:
@@ -519,6 +535,7 @@ def extract_query_to_database(
     max_cancel_pct = float(recon_cfg.get("max_unverified_cancellation_pct", 10.0))
     backup_before_migration = bool(recon_cfg.get("backup_before_migration", True))
     backup_dir = _resolve_backup_dir(recon_cfg, project_root)
+    resolved_report_name = report_name or config.get("report", {}).get("name", "Daily Sales Report")
 
     # Validate HANA config and credentials before creating the SQLite file.
     connector = HanaConnector(config, project_root=project_root)
@@ -539,12 +556,14 @@ def extract_query_to_database(
                 if batch_columns is not None:
                     columns = batch_columns
                     run_id = store.begin_run(
-                        config.get("report", {}).get("name", "Daily Sales Report"),
+                        resolved_report_name,
                         from_date, to_date, columns, fy_start_month=fy_start_month,
                     )
                     continue
                 if rows:
-                    count = store.insert_rows(run_id, total + 1, columns, rows)
+                    count = store.insert_rows(
+                        run_id, total + 1, columns, rows, is_sales=is_sales
+                    )
                     total += count
                     if progress_callback:
                         progress_callback(total)
@@ -567,6 +586,7 @@ def extract_query_to_database(
                 )
             return {
                 "run_id": run_id,
+                "report_name": resolved_report_name,
                 "row_count": total,
                 "database_path": db_path,
                 "columns": columns,
@@ -866,9 +886,24 @@ def clean_database_runs(db_path: Path | str, run_ids: Sequence[str], batch_size:
                 db.connection.execute(f"DROP TABLE IF EXISTS temp.{table}")
 
 
-def list_completed_runs(db_path: Path | str, from_date: date, to_date: date):
+def list_completed_runs(
+    db_path: Path | str,
+    from_date: date,
+    to_date: date,
+    report_name: str | None = None,
+):
     """Return completed extraction runs whose requested date range overlaps selection."""
-    with SalesDatabase(db_path) as db:
+    path = Path(db_path)
+    if not path.is_file():
+        return []
+    with SalesDatabase(path) as db:
+        if report_name is not None:
+            return db.connection.execute(
+                "SELECT run_id, from_date, to_date, row_count FROM extraction_runs "
+                "WHERE status='COMPLETED' AND report_name=? AND from_date <= ? AND to_date >= ? "
+                "ORDER BY started_at, run_id",
+                (report_name, to_date.isoformat(), from_date.isoformat()),
+            ).fetchall()
         return db.connection.execute(
             "SELECT run_id, from_date, to_date, row_count FROM extraction_runs "
             "WHERE status='COMPLETED' AND from_date <= ? AND to_date >= ? "
@@ -877,13 +912,89 @@ def list_completed_runs(db_path: Path | str, from_date: date, to_date: date):
         ).fetchall()
 
 
+def list_report_names(db_path: Path | str) -> list[str]:
+    """Return distinct report names with completed runs without creating a missing database."""
+    path = Path(db_path)
+    if not path.is_file():
+        return []
+    conn = sqlite3.connect(str(path), timeout=5)
+    try:
+        rows = conn.execute(
+            "SELECT DISTINCT report_name FROM extraction_runs "
+            "WHERE status='COMPLETED' ORDER BY report_name"
+        ).fetchall()
+        return [row[0] for row in rows if row[0]]
+    except sqlite3.OperationalError:
+        return []
+    finally:
+        conn.close()
+
+
+def get_latest_completed_run(
+    db_path: Path | str,
+    report_name: str | None = None,
+) -> dict[str, Any] | None:
+    """Return metadata for the newest completed run without creating a missing database."""
+    path = Path(db_path)
+    if not path.is_file():
+        return None
+    conn = sqlite3.connect(str(path), timeout=5)
+    try:
+        if report_name is not None:
+            row = conn.execute(
+                "SELECT run_id, report_name, from_date, to_date, row_count, completed_at "
+                "FROM extraction_runs WHERE status='COMPLETED' AND report_name=? "
+                "ORDER BY completed_at DESC, started_at DESC, rowid DESC LIMIT 1",
+                (report_name,),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT run_id, report_name, from_date, to_date, row_count, completed_at "
+                "FROM extraction_runs WHERE status='COMPLETED' "
+                "ORDER BY completed_at DESC, started_at DESC, rowid DESC LIMIT 1"
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "run_id": row[0],
+            "report_name": row[1],
+            "from_date": row[2],
+            "to_date": row[3],
+            "row_count": row[4],
+            "completed_at": row[5],
+        }
+    except sqlite3.OperationalError:
+        return None
+    finally:
+        conn.close()
+
+
 def list_fy_labels(db_path: Path | str) -> list[str]:
     """Return available financial-year labels in the consolidated dataset, newest first."""
-    with SalesDatabase(db_path) as db:
+    path = Path(db_path)
+    if not path.is_file():
+        return []
+    with SalesDatabase(path) as db:
         rows = db.connection.execute(
             "SELECT DISTINCT fy_label FROM sales_documents_current WHERE fy_label IS NOT NULL ORDER BY fy_label DESC"
         ).fetchall()
         return [row[0] for row in rows]
+
+
+def _parse_iso_date_value(value: Any) -> date | None:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).date()
+        except ValueError:
+            try:
+                return date.fromisoformat(value[:10])
+            except ValueError:
+                return None
+    return None
 
 
 def _write_rows_to_excel(
@@ -907,13 +1018,9 @@ def _write_rows_to_excel(
         for column in columns:
             value = row.get(column)
             if column in date_columns and isinstance(value, str):
-                try:
-                    value = datetime.fromisoformat(value.replace("Z", "+00:00")).date()
-                except ValueError:
-                    try:
-                        value = date.fromisoformat(value[:10])
-                    except ValueError:
-                        pass
+                parsed = _parse_iso_date_value(value)
+                if parsed is not None:
+                    value = parsed
             cell = WriteOnlyCell(sheet, value=value)
             if isinstance(value, str) and value.startswith("="):
                 cell.data_type = "s"
@@ -926,6 +1033,135 @@ def _write_rows_to_excel(
     return output_path, total
 
 
+def _write_rows_to_csv(
+    columns: Sequence[str],
+    row_dicts: Iterable[dict[str, Any]],
+    output_file: Path | str,
+) -> tuple[Path, int]:
+    output_path = Path(output_file)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    date_columns = {c for c in columns if "date" in c.lower()}
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(output_path.parent),
+        prefix=f".{output_path.name}.",
+        suffix=".tmp",
+    )
+    total = 0
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(list(columns))
+            for row in row_dicts:
+                out_row = []
+                for column in columns:
+                    value = row.get(column)
+                    if column in date_columns and value is not None:
+                        parsed = _parse_iso_date_value(value)
+                        if parsed is not None:
+                            value = parsed.isoformat()
+                    out_row.append("" if value is None else value)
+                writer.writerow(out_row)
+                total += 1
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, output_path)
+        return output_path, total
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _prepare_runs_export(
+    db: SalesDatabase,
+    run_ids: Sequence[str],
+    data_type: str,
+    batch_size: int,
+    *,
+    enforce_excel_limit: bool,
+) -> tuple[list[str], Iterable[dict[str, Any]]]:
+    placeholders = ",".join("?" for _ in run_ids)
+    run_meta = db.connection.execute(
+        f"SELECT run_id, status, source_columns_json FROM extraction_runs "
+        f"WHERE run_id IN ({placeholders}) ORDER BY started_at, run_id",
+        tuple(run_ids),
+    ).fetchall()
+    found_ids = {row[0] for row in run_meta}
+    missing_or_incomplete = [
+        rid for rid in run_ids
+        if rid not in found_ids or next(r[1] for r in run_meta if r[0] == rid) != "COMPLETED"
+    ]
+    if missing_or_incomplete:
+        raise ValueError(
+            "One or more selected runs are missing or not completed: "
+            + ", ".join(missing_or_incomplete)
+        )
+
+    if data_type == "CLEANED":
+        row_total = db.connection.execute(
+            f"SELECT COUNT(*) FROM cleaned_sales_rows WHERE run_id IN ({placeholders})",
+            tuple(run_ids),
+        ).fetchone()[0]
+        if row_total == 0:
+            raise ValueError("No cleaned records exist for the selected runs. Run the cleaner first.")
+    else:
+        row_total = db.connection.execute(
+            f"SELECT COUNT(*) FROM extraction_run_lines WHERE run_id IN ({placeholders})",
+            tuple(run_ids),
+        ).fetchone()[0]
+
+    if enforce_excel_limit and row_total > MAX_EXCEL_DATA_ROWS:
+        raise ValueError(
+            f"Export has {row_total:,} data rows, exceeding Excel's "
+            f"{MAX_EXCEL_DATA_ROWS:,}-row worksheet limit. Select a narrower date range."
+        )
+
+    if data_type == "CLEANED":
+        first_cleaned = db.connection.execute(
+            f"SELECT row_json FROM cleaned_sales_rows WHERE run_id IN ({placeholders}) "
+            "ORDER BY run_id, source_row_number LIMIT 1",
+            tuple(run_ids),
+        ).fetchone()
+        columns = list(json.loads(first_cleaned[0]).keys())
+    else:
+        columns = []
+        seen_cols: set[str] = set()
+        for _, _, col_json in run_meta:
+            for col in json.loads(col_json):
+                if col not in seen_cols:
+                    seen_cols.add(col)
+                    columns.append(col)
+
+    def _iter_rows():
+        for run_id in run_ids:
+            if data_type == "CLEANED":
+                cursor = db.connection.execute(
+                    "SELECT row_json FROM cleaned_sales_rows WHERE run_id=? ORDER BY source_row_number",
+                    (run_id,),
+                )
+            else:
+                cursor = db.connection.execute(
+                    """
+                    SELECT p.row_json
+                    FROM extraction_run_lines l
+                    JOIN raw_payloads p ON p.payload_hash = l.payload_hash
+                    WHERE l.run_id=?
+                    ORDER BY l.source_row_number
+                    """,
+                    (run_id,),
+                )
+            while True:
+                batch = cursor.fetchmany(batch_size)
+                if not batch:
+                    break
+                for (payload,) in batch:
+                    yield json.loads(payload)
+
+    return columns, _iter_rows()
+
+
 def export_runs_to_excel(db_path: Path | str, run_ids: Sequence[str],
                          output_file: Path | str, data_type: str = "RAW",
                          batch_size: int = 25000):
@@ -936,85 +1172,28 @@ def export_runs_to_excel(db_path: Path | str, run_ids: Sequence[str],
     if not run_ids:
         raise ValueError("No completed extraction runs found for the selected dates.")
 
-    placeholders = ",".join("?" for _ in run_ids)
     with SalesDatabase(db_path) as db:
-        run_meta = db.connection.execute(
-            f"SELECT run_id, status, source_columns_json FROM extraction_runs "
-            f"WHERE run_id IN ({placeholders}) ORDER BY started_at, run_id",
-            tuple(run_ids),
-        ).fetchall()
-        found_ids = {row[0] for row in run_meta}
-        missing_or_incomplete = [
-            rid for rid in run_ids
-            if rid not in found_ids or next(r[1] for r in run_meta if r[0] == rid) != "COMPLETED"
-        ]
-        if missing_or_incomplete:
-            raise ValueError(
-                "One or more selected runs are missing or not completed: "
-                + ", ".join(missing_or_incomplete)
-            )
+        columns, row_iter = _prepare_runs_export(
+            db, run_ids, data_type, batch_size, enforce_excel_limit=True
+        )
+        return _write_rows_to_excel(columns, row_iter, output_file, data_type.title() + " Sales")
 
-        if data_type == "CLEANED":
-            row_total = db.connection.execute(
-                f"SELECT COUNT(*) FROM cleaned_sales_rows WHERE run_id IN ({placeholders})",
-                tuple(run_ids),
-            ).fetchone()[0]
-            if row_total == 0:
-                raise ValueError("No cleaned records exist for the selected runs. Run the cleaner first.")
-        else:
-            row_total = db.connection.execute(
-                f"SELECT COUNT(*) FROM extraction_run_lines WHERE run_id IN ({placeholders})",
-                tuple(run_ids),
-            ).fetchone()[0]
 
-        if row_total > MAX_EXCEL_DATA_ROWS:
-            raise ValueError(
-                f"Export has {row_total:,} data rows, exceeding Excel's "
-                f"{MAX_EXCEL_DATA_ROWS:,}-row worksheet limit. Select a narrower date range."
-            )
+def export_runs_to_csv(db_path: Path | str, run_ids: Sequence[str],
+                       output_file: Path | str, data_type: str = "RAW",
+                       batch_size: int = 25000):
+    """Stream selected RAW or CLEANED rows from SQLite to a UTF-8 CSV file."""
+    batch_size = _validate_batch_size(batch_size)
+    if data_type not in {"RAW", "CLEANED"}:
+        raise ValueError("data_type must be RAW or CLEANED")
+    if not run_ids:
+        raise ValueError("No completed extraction runs found for the selected dates.")
 
-        if data_type == "CLEANED":
-            first_cleaned = db.connection.execute(
-                f"SELECT row_json FROM cleaned_sales_rows WHERE run_id IN ({placeholders}) "
-                "ORDER BY run_id, source_row_number LIMIT 1",
-                tuple(run_ids),
-            ).fetchone()
-            columns = list(json.loads(first_cleaned[0]).keys())
-        else:
-            columns = []
-            seen_cols: set[str] = set()
-            for _, _, col_json in run_meta:
-                for col in json.loads(col_json):
-                    if col not in seen_cols:
-                        seen_cols.add(col)
-                        columns.append(col)
-
-        def _iter_rows():
-            for run_id in run_ids:
-                if data_type == "CLEANED":
-                    cursor = db.connection.execute(
-                        "SELECT row_json FROM cleaned_sales_rows WHERE run_id=? ORDER BY source_row_number",
-                        (run_id,),
-                    )
-                else:
-                    cursor = db.connection.execute(
-                        """
-                        SELECT p.row_json
-                        FROM extraction_run_lines l
-                        JOIN raw_payloads p ON p.payload_hash = l.payload_hash
-                        WHERE l.run_id=?
-                        ORDER BY l.source_row_number
-                        """,
-                        (run_id,),
-                    )
-                while True:
-                    batch = cursor.fetchmany(batch_size)
-                    if not batch:
-                        break
-                    for (payload,) in batch:
-                        yield json.loads(payload)
-
-        return _write_rows_to_excel(columns, _iter_rows(), output_file, data_type.title() + " Sales")
+    with SalesDatabase(db_path) as db:
+        columns, row_iter = _prepare_runs_export(
+            db, run_ids, data_type, batch_size, enforce_excel_limit=False
+        )
+        return _write_rows_to_csv(columns, row_iter, output_file)
 
 
 def export_consolidated_fy_to_excel(

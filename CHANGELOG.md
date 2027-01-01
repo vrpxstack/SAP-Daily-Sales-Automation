@@ -10,8 +10,11 @@
 - Added `CLEANER_VERSION` and deterministic `cleaner_rules_hash()` (sorting sets/tuples before JSON serialization) in `src/cleaner_engine.py` so rule changes automatically trigger re-cleaning.
 - Updated `src/sqlite_store.py` (`clean_database_runs()`) to incrementally upsert staged cleaned & validation rows into `cleaned_sales_current` / `cleaned_sales_validation_current` inside the same atomic transaction, skipping unchanged `(payload_hash, cleaned_hash, cleaner_version, rules_hash, status)` rows. Preserved `_import_cleaner_helpers()` as a 3-tuple via `_import_cleaner_metadata()`.
 - Updated `src/reconciliation.py` (`reconcile_run()`) to propagate `CANCELLED` and `REINSTATED` status changes to `cleaned_sales_current` inside the same atomic transaction as `sales_documents_current`.
+- Added `shared_cleaner_rules.json` loading and type/JSON validation in `src/config.py` (`get_cleaner_rules(config, db_path=...)`) and wired `db_path` in `run_pipeline()` and `src/main.py` so placing one shared rules file beside the SQLite DB overrides `config.json["cleaner"]` across both apps (fallback retained when absent).
+- Fixed `parse_invoice_dates()` in `src/cleaner_engine.py` by adding `format="mixed"` on the non-ISO branch (caught by the cross-repo parity test; prevents `"10-Apr-2026"` from becoming `NaT` when mixed with `"10-04-2026"` while keeping ISO dates parsed strictly Y-M-D).
 - Bumped `config/config.example.json` version to `0.2.6`.
-- Added `tests/test_shared_v3_schema.py` and updated `tests/test_v025_reconciliation.py` (34/34 tests passing).
+- Added multi-report SQL discovery (`sql/*.sql`, skipping `*.example.sql` and subfolders), optional `@@FROM_DATE@@` / `@@TO_DATE@@` tokens for non-sales queries, GUI multi-select checklist with per-report `Daily` schedule toggles (`report.disabled_in_schedule`), isolated non-sales RAW storage (`is_sales=False`), failure-isolated `run_reports()` in `src/run_scheduled.py`, and UTF-8-BOM CSV export (`export_runs_to_csv()`).
+- Added `tests/test_shared_v3_schema.py`, `tests/test_shared_rules.py`, and `tests/test_multi_reports.py`, and updated `tests/test_v025_reconciliation.py` and `tests/test_config_and_hana.py` (44/44 tests passing).
 
 ## v0.2.5 — Data Architecture and Document-Level Reconciliation
 

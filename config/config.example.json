@@ -10,7 +10,9 @@
   },
   "report": {
     "name": "Daily Sales Report",
-    "sql_file": "sql/Daily_Report_Template.example.sql"
+    "sql_file": "sql/Daily_Report_Template.example.sql",
+    "sql_directory": "sql",
+    "disabled_in_schedule": []
   },
   "database": {
     "path": "database/sap_daily_sales.sqlite3",
