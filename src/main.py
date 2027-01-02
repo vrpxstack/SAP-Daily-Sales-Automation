@@ -447,14 +447,29 @@ class SAPDailySalesApp(tk.Tk):
             row = ttk.Frame(self.reports_inner)
             row.pack(fill="x", padx=2, pady=2)
 
-            run_default = previous_checks.get(report.key, True)
+            run_default = previous_checks.get(
+                report.key,
+                report.has_date_tokens or (not report.require_date_tokens),
+            )
             run_var = tk.BooleanVar(value=run_default)
             sched_var = tk.BooleanVar(value=report.scheduled)
             self.report_run_vars[report.key] = run_var
             self.report_sched_vars[report.key] = sched_var
 
-            kind_tag = "Sales + Reconcile" if report.is_sales else "Raw SQL"
-            label_text = f"{report.name}  ({report.sql_path.name})  [{kind_tag}]"
+            if report.is_sales:
+                kind_tag = "Sales + Reconcile"
+            elif not report.require_date_tokens:
+                kind_tag = "Raw SQL - No Date"
+            else:
+                kind_tag = "Raw SQL"
+            if report.require_date_tokens and not report.has_date_tokens:
+                kind_tag = f"{kind_tag} - Missing @@FROM_DATE@@/@@TO_DATE@@"
+            display_path = (
+                report.sql_path.name
+                if report.require_date_tokens
+                else f"{report.sql_path.parent.name}/{report.sql_path.name}"
+            )
+            label_text = f"{report.name}  ({display_path})  [{kind_tag}]"
             run_cb = ttk.Checkbutton(row, text=label_text, variable=run_var)
             run_cb.pack(side="left", anchor="w")
 
@@ -736,6 +751,20 @@ class SAPDailySalesApp(tk.Tk):
         ]
         if not selected_reports:
             messagebox.showwarning("No Reports Selected", "Tick at least one SQL report to run.")
+            return
+
+        missing_tokens = [
+            r.sql_path.name
+            for r in selected_reports
+            if r.require_date_tokens and not r.has_date_tokens
+        ]
+        if missing_tokens:
+            messagebox.showerror(
+                "Missing Date Placeholders",
+                "Queries in sql/ must include both @@FROM_DATE@@ and @@TO_DATE@@ placeholders so tables are never exported without a date filter.\n"
+                "(Move intentional date-less snapshot queries into sql/no_date/.)\n\n"
+                "Missing placeholders in:\n• " + "\n• ".join(missing_tokens),
+            )
             return
 
         self._set_busy(True)

@@ -143,6 +143,7 @@ class ReportDefinition:
     reconcile: bool
     clean: bool
     scheduled: bool
+    has_date_tokens: bool = True
 
 
 def _report_key(sql_path: Path, project_root: Path) -> str:
@@ -186,11 +187,20 @@ def _match_override(
     return {}
 
 
+def _has_required_date_tokens(sql_path: Path) -> bool:
+    try:
+        sql = sql_path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return False
+    return "@@FROM_DATE@@" in sql and "@@TO_DATE@@" in sql
+
+
 def _build_report_definition(
     sql_path: Path,
     default_name: str,
     *,
     is_sales: bool,
+    require_date_tokens: bool,
     project_root: Path,
     disabled_folded: set[str],
     overrides: dict[str, Any],
@@ -203,18 +213,14 @@ def _build_report_definition(
     if not name:
         name = default_name
     if name.casefold() in used_names:
-        name = f"{name} ({sql_path.name})"
+        candidate = f"{name} ({sql_path.name})"
+        name = candidate if candidate.casefold() not in used_names else f"{name} ({key})"
     used_names.add(name.casefold())
 
     ids = _report_identifiers(key, sql_path, name)
     ids.add(default_name.casefold())
     disabled = any(identifier in disabled_folded for identifier in ids)
     scheduled = bool(override["scheduled"]) if "scheduled" in override else (not disabled)
-    require_tokens = (
-        bool(override["require_date_tokens"])
-        if "require_date_tokens" in override
-        else is_sales
-    )
     reconcile = bool(override["reconcile"]) if "reconcile" in override else is_sales
     clean = bool(override["clean"]) if "clean" in override else is_sales
     return ReportDefinition(
@@ -222,10 +228,11 @@ def _build_report_definition(
         name=name,
         sql_path=sql_path,
         is_sales=is_sales,
-        require_date_tokens=require_tokens,
+        require_date_tokens=require_date_tokens,
         reconcile=reconcile,
         clean=clean,
         scheduled=scheduled,
+        has_date_tokens=_has_required_date_tokens(sql_path),
     )
 
 
@@ -233,7 +240,7 @@ def discover_reports(
     config: dict[str, Any],
     project_root: Path = PROJECT_ROOT,
 ) -> list[ReportDefinition]:
-    """Discover the primary sales SQL report plus additional top-level sql/*.sql queries."""
+    """Discover primary sales SQL, date-required sql/*.sql, and non-date sql/no_date/*.sql queries."""
     report_cfg = config.get("report", {})
     if not isinstance(report_cfg, dict):
         raise ValueError("report configuration section must be a JSON object.")
@@ -254,6 +261,12 @@ def discover_reports(
     primary_path = get_project_path(primary_sql_cfg, project_root=project_root)
     primary_name = str(report_cfg.get("name") or "Daily Sales Report").strip() or "Daily Sales Report"
     sql_dir = get_project_path(report_cfg.get("sql_directory", "sql"), project_root=project_root)
+    no_date_cfg = report_cfg.get("no_date_sql_directory")
+    no_date_dir = (
+        get_project_path(no_date_cfg, project_root=project_root)
+        if no_date_cfg
+        else sql_dir / "no_date"
+    )
 
     reports: list[ReportDefinition] = []
     used_names: set[str] = set()
@@ -267,6 +280,7 @@ def discover_reports(
                 primary_path,
                 primary_name,
                 is_sales=True,
+                require_date_tokens=True,
                 project_root=project_root,
                 disabled_folded=disabled_folded,
                 overrides=overrides,
@@ -274,8 +288,10 @@ def discover_reports(
             )
         )
 
-    if sql_dir.is_dir():
-        for sql_path in sorted(sql_dir.glob("*.sql"), key=lambda p: p.name.casefold()):
+    for scan_dir, req_tokens in ((sql_dir, True), (no_date_dir, False)):
+        if not scan_dir.is_dir():
+            continue
+        for sql_path in sorted(scan_dir.glob("*.sql"), key=lambda p: p.name.casefold()):
             if not sql_path.is_file():
                 continue
             resolved = sql_path.resolve()
@@ -289,6 +305,7 @@ def discover_reports(
                     sql_path,
                     sql_path.stem,
                     is_sales=False,
+                    require_date_tokens=req_tokens,
                     project_root=project_root,
                     disabled_folded=disabled_folded,
                     overrides=overrides,
@@ -372,9 +389,9 @@ def prepare_sql(
         raise TypeError("from_date and to_date must be date instances.")
     if require_date_tokens:
         if "@@FROM_DATE@@" not in sql:
-            raise ValueError("FROM DATE placeholder was not found in the SQL file.")
+            raise ValueError("FROM DATE placeholder (@@FROM_DATE@@) was not found in the SQL file.")
         if "@@TO_DATE@@" not in sql:
-            raise ValueError("TO DATE placeholder was not found in the SQL file.")
+            raise ValueError("TO DATE placeholder (@@TO_DATE@@) was not found in the SQL file.")
     return (
         sql.replace("@@FROM_DATE@@", from_date.strftime("%Y-%m-%d"))
         .replace("@@TO_DATE@@", to_date.strftime("%Y-%m-%d"))
@@ -409,6 +426,7 @@ def run_pipeline(
             reconcile=True,
             clean=True,
             scheduled=True,
+            has_date_tokens=_has_required_date_tokens(sql_path) if sql_path.is_file() else False,
         )
     else:
         active_report = report
