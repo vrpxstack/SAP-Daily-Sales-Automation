@@ -1,14 +1,15 @@
-# SAP Daily Sales Automation v0.2.4
+# SAP Daily Sales Automation v0.2.6
 
-Windows desktop application for extracting SAP HANA sales-report data, retaining RAW results in SQLite, running the existing SAP Sales Cleaner v7 rules, and exporting RAW or CLEANED Excel workbooks on demand.
+Windows desktop application for extracting SAP HANA sales-report data, retaining RAW results in SQLite, running the existing SAP Sales Cleaner v7 rules, maintaining a consolidated typed `cleaned_sales_current` table shared with **Trade Intelligence**, and exporting RAW or CLEANED Excel workbooks on demand.
 
 ## Features
 
-- SAP HANA date-range extraction using the configured SQL report.
+- SAP HANA date-range extraction using the configured primary sales SQL report plus any additional `.sql` queries placed in `sql/`.
+- Selectable checklist in the GUI to run one or multiple SQL queries sequentially, with per-query `Daily` schedule toggles.
 - Streaming extraction and SQLite inserts in batches (25,000 rows by default).
-- Separate RAW and CLEANED datasets; cleaning does not modify RAW rows.
+- Separate RAW and CLEANED datasets for Item-wise Sales; non-sales SQL reports store RAW history in SQLite without affecting `cleaned_sales_current` or Trade Intelligence.
 - Cleaner validation output and a persistent export-customer master.
-- Date-range Excel export from data already stored in SQLite (no HANA query is run during export).
+- On-demand Excel (`.xlsx`) or CSV (`.csv`) export from SQLite by report and date range (no HANA query is run during export, and no files are created until exported).
 - Excel date fields displayed as `DD-MM-YYYY`.
 - GUI tab for viewing and changing the active SQLite database file.
 
@@ -54,9 +55,15 @@ The example configuration is `config/config.example.json` (using placeholders �
 | `hana.connect_timeout` | Connection timeout in seconds (passed as `connectTimeout` in ms) | `30` |
 | `hana.password_env_file` | Password file path relative to project root (must stay inside project root) | `password.env` |
 | `hana.password_env_variable` | Variable containing the password | `HANA_PASSWORD` |
-| `report.sql_file` | SQL report file | `sql/Daily_Report_Template.example.sql` |
+| `report.sql_file` | Primary Item-wise Sales SQL report file | `sql/Daily_Report_Template.example.sql` |
+| `report.sql_directory` | Directory scanned for additional top-level `*.sql` queries (`*.example.sql` skipped) | `sql` |
+| `report.disabled_in_schedule` | List of report keys/filenames excluded from `src/run_scheduled.py` | `[]` |
 | `database.path` | SQLite database file path; absolute or project-root-relative | `database/sap_daily_sales.sqlite3` |
 | `database.batch_size` | Extraction/cleaning/export batch size (must be `>= 1`) | `25000` |
+| `reconciliation.fy_start_month` | First month of financial year (`4` = April–March) | `4` |
+| `reconciliation.max_unverified_cancellation_pct` | Max % of active FY rows that may be cancelled by snapshot-diff without HANA verification | `10` |
+| `reconciliation.backup_before_migration` | Automatically create and integrity-check an online backup before schema upgrades | `true` |
+| `reconciliation.backup_directory` | Directory for pre-migration SQLite backups | `database/backups` |
 | `cleaner.export_invoice_prefixes` | Invoice number prefixes classified as `Export` | `["EXP-"]` |
 | `cleaner.interbranch_company_prefixes` | Company name prefixes classified as `Inter-Branch Sale` (excluding export-sample suffix) | `["Example Corp"]` |
 | `cleaner.sample_customer_names` | Customer names classified as `Sample` (case-insensitive) | `["sales & distribution"]` |
@@ -84,10 +91,13 @@ Do not change the database location while an extraction, cleaning or export oper
 
 ### 1. Extract SAP data
 
-1. Open the **SAP Extraction** tab.
-2. Select the report date range and start extraction.
-3. The application streams HANA results and inserts rows into SQLite in configured batches.
-4. A record is created in `extraction_runs` for the extraction attempt. Successful result rows are stored in `raw_sales_rows` and associated with the run ID.
+1. Place any additional `.sql` queries directly inside the `sql/` folder (files ending in `.example.sql` and subfolders are ignored).
+2. Open the **SAP Extraction** tab (click **Refresh sql/** if you added files while the app was open).
+3. Select the report date range, tick the queries to run, and optionally toggle **Daily** on each row to include/exclude it from the scheduled job.
+4. Click **Run Selected Reports**. Selected queries run one by one, streaming HANA results into SQLite in configured batches.
+5. A record is created in `extraction_runs` per report, with RAW payloads stored in `raw_payloads` / `extraction_run_lines`. Only the primary Item-wise Sales report updates `sales_documents_current`.
+
+- `@@FROM_DATE@@` and `@@TO_DATE@@` are required for the primary sales report and optional for additional SQL queries in `sql/` (if present, they are substituted with `YYYY-MM-DD`; snapshot queries without date tokens run as-is).
 
 RAW rows are retained separately from cleaner output. Do not manually edit the SQLite database while the application is running.
 
@@ -107,66 +117,83 @@ Key cleaner behaviour:
 - Classification rules (`export_invoice_prefixes`, `interbranch_company_prefixes`, `sample_customer_names`, `export_sample_suffix`, `scrap_item_prefixes`, `marketing_item_prefixes`) are loaded from the `cleaner` section of `config/config.json`, keeping organisation-specific names out of source control. Both `Pvt Ltd` / `Pvt. Ltd.` and `Private Limited` variants are supported; entities matching `<company prefix> <entity> - <export_sample_suffix>` classify as `Commercial Sale` + `Sample` (excluded from `Inter-Branch Sale`).
 - Standalone Excel/CSV/Unicode text cleaning remains available directly through `src/cleaner_engine.py` (`run_cleaner`).
 
-### 3. Export Excel
+### 3. Export Excel or CSV
 
-1. Open **Excel Export**.
-2. Select the from/to dates and choose `RAW` or `CLEANED`.
-3. For CLEANED export, run the cleaner first for the relevant extraction runs.
-4. Click **Export to Excel** and choose the output file location when prompted.
+1. Open **Data Export**.
+2. Choose the **Report** from the dropdown (and click **Use Latest Dates** if you want the dates of its most recent completed run).
+3. Select the from/to dates, **Data Type** (`RAW` for any report, or `CLEANED` for the primary sales report), and **Export Format** (`Excel (.xlsx)` or `CSV (.csv)`).
+4. For `CLEANED` export, run the cleaner first for the relevant sales extraction runs.
+5. Click **Export to File** and choose the output file location when prompted.
 
-Exports run on a background thread from SQLite and do not reconnect to SAP HANA. Before writing, the exporter verifies every selected run is `COMPLETED` and enforces Excel's `1,048,575`-data-row worksheet limit. RAW exports union columns across selected runs in first-seen order. Date-like fields are exported as Excel date values formatted `DD-MM-YYYY`, and strings starting with `=` are written explicitly as text (`data_type = "s"`) to prevent Excel formula injection. The GUI uses a shared progress bar and status line visible across all tabs, and writes rotating logs to `logs/app.log`.
+Exports run on a background thread from SQLite and do not reconnect to SAP HANA. Before writing, the exporter verifies every selected run is `COMPLETED`, enforces Excel's `1,048,575`-data-row worksheet limit for `.xlsx` files (CSV exports have no row cap), and unions columns across selected runs in first-seen order. Excel exports format date-like fields as `DD-MM-YYYY` and write `=`-prefixed strings explicitly as text (`data_type = "s"`); CSV exports write UTF-8 with BOM (`utf-8-sig`) and ISO `YYYY-MM-DD` dates. The GUI uses a shared progress bar and status line visible across all tabs, and writes rotating logs to `logs/app.log`.
 
 ### 4. Headless / scheduled execution
 
-`src/run_scheduled.py` invokes `config.run_pipeline()` for the previous calendar day, extracting into SQLite and running the cleaner automatically while logging to `logs/scheduled.log`. Windows Task Scheduler registration is not automated yet.
+`src/run_scheduled.py` discovers enabled SQL reports in `sql/` (all top-level `*.sql` files except `*.example.sql` and entries in `report.disabled_in_schedule`) and runs them one by one for the previous calendar day (`date.today() - timedelta(days=1)`), isolating failures so remaining reports still run while logging to `logs/scheduled.log`. Only the primary Item-wise Sales report runs reconciliation and the cleaner (`cleaned_sales_current` / `v_sales_facts_active`). Windows Task Scheduler registration is not automated yet.
 
 ## Project modules
 
 | Module | Role |
 |---|---|
-| `src/config.py` | Headless config loading, atomic config writes, `batch_size` validation, SQL loading/date substitution, and `run_pipeline()` |
-| `src/hana_connector.py` | SAP HANA connection management (`connectTimeout`, `dotenv_values()`), schema validation, and streaming query execution |
-| `src/sqlite_store.py` | SQLite schema, immutable RAW storage, atomic TEMP-staged cleaning, cross-batch checks, `export_customers` maintenance, and streaming Excel export |
+| `src/config.py` | Headless config loading, atomic config writes, `batch_size`/reconciliation/cleaner validation, SQL loading/date substitution, and `run_pipeline()` |
+| `src/migrations.py` | Forward-only schema migrations (`v1 → v2`), verified online SQLite backup (`backup_sqlite_database()`), and legacy `raw_sales_rows` backfill |
+| `src/reconciliation.py` | FY labeling, deterministic `doc_line_key` (`sap_internal` / `fallback`), canonical payload hashing, idempotent incremental reconciliation, and cancellation guardrails |
+| `src/hana_connector.py` | SAP HANA connection management (`connectTimeout`, `dotenv_values()`), schema validation, streaming query execution, and `CANCELED = 'Y'` lookup |
+| `src/sqlite_store.py` | SQLite persistence, content-addressed RAW history, atomic TEMP-staged cleaning, cross-batch checks, run-based and consolidated-FY Excel exports |
 | `src/cleaner_engine.py` | SAP Sales Cleaner v7 transformation/validation (`clean_dataframe()` for SQLite and `run_cleaner()` for standalone files) |
 | `src/main.py` | Tkinter desktop GUI with background workers, shared status bar, and rotating file logging |
 | `src/run_scheduled.py` | Headless daily extraction + cleaning entry point |
 
 ## SQLite schema
 
-The application initializes the following tables (schema version currently recorded as `1` in `schema_metadata`).
+The application automatically migrates databases to **schema version `3`** (creating a verified online backup in `database/backups/` before upgrading an existing database with data). See [`docs/SHARED_DB_CONTRACT.md`](docs/SHARED_DB_CONTRACT.md) for the cross-application contract shared with **Trade Intelligence**.
 
-| Table | Columns | Purpose |
-|---|---|---|
-| `schema_metadata` | `key` (TEXT, PK), `value` (TEXT, NOT NULL) | Stores schema metadata/version. |
-| `extraction_runs` | `run_id` (TEXT, PK), `report_name`, `from_date`, `to_date`, `started_at`, `completed_at`, `status`, `row_count`, `source_columns_json`, `error_text` | One record per extraction attempt, including period, status, row count and source-column list. |
-| `raw_sales_rows` | `id` (INTEGER, PK), `run_id` (FK), `source_row_number`, `row_json`, `row_hash` | Original HANA rows serialized as JSON, with source order and row hash. Unique constraint on `(run_id, source_row_number)`. |
-| `cleaned_sales_rows` | `id` (INTEGER, PK), `run_id` (FK), `source_row_number`, `row_json`, `row_hash` | Cleaner output serialized as JSON and linked to its source run/row. Unique constraint on `(run_id, source_row_number)`. |
-| `validation_results` | `id` (INTEGER, PK), `run_id` (FK), `source_row_number`, `severity`, `field_name`, `message`, `details_json` | Cleaner validation findings and related details. |
-| `export_customers` | `party_code` (TEXT, PK), `party_name`, `first_seen_date`, `last_seen_date`, `source_run_id` (FK) | Persistent customer master used by cleaner classification logic. |
-| `cancellation_adjustments` | `id` (INTEGER, PK), `source_run_id` (FK), `document_type`, `document_number`, `document_date`, `adjustment_type`, `detected_at`, `details_json` | Schema foundation for cancellation adjustment records; full cancellation reconciliation workflow is not implemented in this release. |
+| Table / View | Purpose |
+|---|---|
+| `schema_metadata` | Records current `schema_version` (`3`). |
+| `schema_migrations` | Forward migration audit trail (`version`, `name`, `applied_at`, `backup_path`). |
+| `extraction_runs` | One record per extraction attempt, including `fy_label` and `is_full_fy`. |
+| `raw_payloads` | Content-addressed immutable RAW JSON payloads (`payload_hash` PK) — unchanged rows are stored once across overlapping FY-to-date runs. |
+| `extraction_run_lines` | Per-run index mapping `(run_id, source_row_number)` to `doc_line_key`, `key_source`, and `payload_hash`. |
+| `sales_documents_current` | Consolidated FY state with one row per `doc_line_key`, typed indexed columns, `status` (`ACTIVE`/`CANCELLED`), and run lineage. |
+| `cleaned_sales_current` | Consolidated typed, indexed cleaned sales facts keyed by `doc_line_key` (no duplicate raw JSON blob), with `source_origin`, `status`, `cleaner_version`, `rules_hash`, and `cancelled_at`. Read directly by Trade Intelligence. |
+| `cleaned_sales_validation_current` | Current GST, duplicate, and total-reconciliation validation state per `doc_line_key`. |
+| `v_sales_facts_active` | Read view exposing `cleaned_sales_current WHERE status = 'ACTIVE'` for Trade Intelligence dashboards and Transit Insurance. |
+| `reconciliation_runs` | Idempotent audit and counts (`new`, `updated`, `unchanged`, `cancelled`, `duplicate_key_count`) per reconciled run. |
+| `cancellation_adjustments` | Append-only reversal ledger (`CANCELLED` / `REINSTATED`) linked by `doc_line_key` and `reversal_run_id`. |
+| `raw_sales_rows` | Retained read-only legacy `v1` archive table (existing rows are backfilled into `raw_payloads` and `extraction_run_lines`, never deleted). |
+| `cleaned_sales_rows` | Cleaner output per run (mutable/replaceable on atomic re-clean). |
+| `validation_results` | Row-level cleaner validation exceptions and warnings. |
+| `export_customers` | Persistent export-customer master (`party_code`, `party_name`, `first_seen_date`, `last_seen_date`, `source_run_id`). |
 
-Foreign-key relationships: `raw_sales_rows.run_id`, `cleaned_sales_rows.run_id`, `validation_results.run_id`, `cancellation_adjustments.source_run_id`, and `export_customers.source_run_id` reference `extraction_runs.run_id`.
+SQLite is configured with foreign-key enforcement, WAL journal mode, `synchronous=NORMAL`, and a 60-second busy timeout. Opening an already-migrated database skips writes on startup.
 
-Indexes created by the application:
+### Sharing this database with Trade Intelligence
 
-- `idx_raw_sales_run` on `raw_sales_rows(run_id, id)`
-- `idx_cleaned_sales_run` on `cleaned_sales_rows(run_id, id)`
-- `idx_validation_run` on `validation_results(run_id, source_row_number)`
-- `idx_runs_dates` on `extraction_runs(from_date, to_date, status)`
+1. In **Database Location**, select a local SSD `.sqlite3` file outside both repositories (never OneDrive / Google Drive / network share).
+2. Place one **`shared_cleaner_rules.json`** file right next to that `.sqlite3` file (overrides `config/config.json["cleaner"]` in both apps so classifications stay identical; falls back to `config/config.json["cleaner"]` when absent).
+3. Run your extraction (with cleaning enabled) so `cleaned_sales_current` and `v_sales_facts_active` are populated.
+4. Point **Trade Intelligence**'s first-time setup to that **exact same `.sqlite3` file path**; it will store its own operational tables in `ti_schema_migrations` and read `v_sales_facts_active` live in read-only mode.
 
-RAW and CLEANED row content is stored in JSON payloads rather than a fixed SQL column for every SAP report field. The `row_hash` is calculated for each serialized row. SQLite is configured with foreign-key enforcement, WAL journal mode, `synchronous=NORMAL` and a 60-second busy timeout. Opening an already-initialized database skips rewriting `schema_metadata` when `schema_version` already matches, avoiding unnecessary write transactions on read-only operations.
+### Reconciliation and cancellation behaviour
+
+- **Document-line key (`doc_line_key`):** Prefers SAP internal keys (`sap:{ObjType}:{DocEntry}:{LineNum}`) when `SAP ObjType`, `SAP DocEntry`, and `SAP LineNum` are present in the query output; otherwise falls back to `fb:{Document Type}|{Branch}|{Invoice No}|{Invoice Date}|{Line Num}` with a warning log.
+- **Partial runs** (`is_full_fy = 0`) never mark missing rows as cancelled.
+- **Full-FY runs** (starting on day 1 of `fy_start_month`, e.g. `1 April`) verify missing `SAP DocEntry` rows via `OINV`/`ORIN WHERE "CANCELED" = 'Y'` when a live HANA connector is available, and enforce `max_unverified_cancellation_pct` (default `10%`) when running snapshot-diff without HANA verification.
+- Reconciling an already-completed run is idempotent (no duplicate adjustments or unnecessary writes).
+- On the **Excel Export** tab, **Export Consolidated FY** exports only `ACTIVE` rows from `sales_documents_current` for the latest financial year.
 
 ## Current scope and known limitations
 
-- The export date selector resolves completed extraction runs by overlap of extraction periods. It does not yet filter records by each row's SAP document date.
-- The consolidated financial-year dataset and historical cancellation detection/adjustment workflow are not implemented yet. `cancellation_adjustments` is currently a schema foundation.
+- The export date selector resolves completed extraction runs by overlap of extraction periods; use **Export Consolidated FY** to export active reconciled records from `sales_documents_current`.
+- When `shared_cleaner_rules.json` is absent, SDSA reads `config/config.json["cleaner"]` and standalone Trade Intelligence reads `sap_sales_cleaner_profile.json` (with a deprecation warning).
 - The scheduler entry point (`src/run_scheduled.py`) runs headless extraction and cleaning for the previous day into SQLite; Windows Task Scheduler installation/management is not automated yet.
 - The database location tab switches to an existing database without merging it. Confirm the selected database is the one you intend to use.
 - No business SQL changes are made by this release; the supplied SQL template and current HANA connection behaviour are retained.
 
 ## Tests
 
-Run the project unit tests (20 tests covering cleaner rules, ISO/DMY date parsing, cross-batch export inheritance and duplicates, atomic re-clean rollback, SQLite exports, formula protection, config helpers, SQL date substitution, `run_scheduled.py` importability, and mocked `HanaConnector` validation) from the project root:
+Run the project unit tests (36 tests covering `shared_cleaner_rules.json` loading/validation, mixed non-ISO date parsing, schema `v3` shared tables, incremental `rules_hash` cleaning, cancellation propagation, cleaner rules, ISO/DMY date parsing, cross-batch export inheritance and duplicates, atomic re-clean rollback, SQLite migrations and pre-migration backups, content-addressed RAW deduplication, incremental FY reconciliation, cancellation guardrails, formula protection, config helpers, SQL date substitution, `run_scheduled.py`, and mocked `HanaConnector` validation) from the project root:
 
 ```powershell
 py -m unittest discover -s tests -v

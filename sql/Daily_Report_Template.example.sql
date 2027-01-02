@@ -51,7 +51,10 @@ SELECT DISTINCT
               AND x."LineNum" = t1."LineNum" AND x."RelateType" = 1 GROUP BY x."TaxRate"), 0) AS "IGSTRate",
     t1."LineTotal" AS "Total Amount",
     T8."ItmsGrpCod" AS "Division",
-    '' AS "AR Credit Memo No & dt"
+    '' AS "AR Credit Memo No & dt",
+    T1."ObjType" AS "SAP ObjType",
+    T1."DocEntry" AS "SAP DocEntry",
+    T1."LineNum" AS "SAP LineNum"
 FROM OINV t0
 INNER JOIN INV1 t1 ON t1."DocEntry" = t0."DocEntry"
 LEFT OUTER JOIN NNM1 a0 ON a0."Series" = t0."Series"
@@ -116,7 +119,10 @@ SELECT DISTINCT
               AND x."LineNum" = t1."LineNum" AND x."RelateType" = 1 GROUP BY x."TaxRate"), 0) AS "IGSTRate",
     -1 * t1."LineTotal" AS "Total Amount",
     T8."ItmsGrpCod" AS "Division",
-    '0' AS "AR Credit Memo No & dt"
+    '0' AS "AR Credit Memo No & dt",
+    T1."ObjType" AS "SAP ObjType",
+    T1."DocEntry" AS "SAP DocEntry",
+    T1."LineNum" AS "SAP LineNum"
 FROM ORIN t0
 INNER JOIN RIN1 t1 ON t1."DocEntry" = t0."DocEntry"
 LEFT OUTER JOIN NNM1 a0 ON a0."Series" = t0."Series"

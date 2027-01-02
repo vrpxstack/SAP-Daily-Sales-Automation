@@ -10,11 +10,19 @@
   },
   "report": {
     "name": "Daily Sales Report",
-    "sql_file": "sql/Daily_Report_Template.example.sql"
+    "sql_file": "sql/Daily_Report_Template.example.sql",
+    "sql_directory": "sql",
+    "disabled_in_schedule": []
   },
   "database": {
     "path": "database/sap_daily_sales.sqlite3",
     "batch_size": 25000
+  },
+  "reconciliation": {
+    "fy_start_month": 4,
+    "max_unverified_cancellation_pct": 10,
+    "backup_before_migration": true,
+    "backup_directory": "database/backups"
   },
   "cleaner": {
     "export_invoice_prefixes": ["EXP-"],
@@ -33,7 +41,7 @@
   },
   "application": {
     "name": "SAP Daily Sales Automation",
-    "version": "0.2.4",
+    "version": "0.2.6",
     "log_level": "INFO"
   }
 }
