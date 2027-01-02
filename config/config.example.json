@@ -12,6 +12,7 @@
     "name": "Daily Sales Report",
     "sql_file": "sql/Daily_Report_Template.example.sql",
     "sql_directory": "sql",
+    "no_date_sql_directory": "sql/no_date",
     "disabled_in_schedule": []
   },
   "database": {
